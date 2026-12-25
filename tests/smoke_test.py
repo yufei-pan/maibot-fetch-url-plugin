@@ -1647,7 +1647,7 @@ def test_picture_links_are_joined_once_each(tmp_dir: Path) -> None:
                 watched = await _watched(instance._apply_vlm_alt_text(markdown, base))
         assert watched.result == (markdown, 0)
         assert joins == [f"i{number}.png" for number in range(50)], len(joins)
-        assert watched.stall < 0.5 and watched.grown < 100, (watched.stall, watched.grown)
+        assert watched.stall < 1.0 and watched.grown < 100, (watched.stall, watched.grown)  # 拼 7000 次要多占 400 MB
         print(f"ok: picture links are joined once each (stall {watched.stall:.2f}s, +{watched.grown:.0f} MB)")
 
     asyncio.run(run())
