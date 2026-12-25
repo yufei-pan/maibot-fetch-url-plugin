@@ -1648,6 +1648,86 @@ def test_image_pixel_budget() -> None:
     print("ok: images are judged by width x height x frames before decoding")
 
 
+def test_truncation_keeps_metadata_lines() -> None:
+    async def run() -> None:
+        instance = _direct_plugin()
+        instance._max_content_length = 100
+        result = await instance._build_text_result(
+            markdown="y" * 300, provider="jina", url="https://e.com", final_url="https://e.com",
+            metadata={"title": "页面标题"}, start_char=0, end_char=-1, on_exceed="truncate", summary_focus="",
+        )
+        content = result["content"]
+        assert "标题：页面标题" in content, content
+        assert content.count("本次窗口") == 1 and "本次窗口 [0, 100)" in content, content
+
+    asyncio.run(run())
+    print("ok: truncation notice keeps the title and reports one window")
+
+
+def test_jina_tried_when_direct_probe_fails() -> None:
+    async def run() -> None:
+        jina_status = [200]
+
+        def jina_respond(path, headers):
+            return jina_status[0], {"Content-Type": "text/plain; charset=utf-8"}, "# 经 jina\n\n正文".encode()
+
+        server, port, _ = await _serve(_text("no", status=403))
+        jina, jina_port, jina_hits = await _serve(jina_respond)
+        names = {"deny.test": [_PUBLIC], "jina.test": [_PUBLIC], "inside.test": [_INTERNAL]}
+        with _patched("JINA_READER_BASE", f"http://jina.test:{jina_port}/"):
+            async with _fake_net(names):
+                instance = _direct_plugin()
+                instance._jina_enabled = True
+                out = await _fetch(instance, f"http://deny.test:{port}/a")
+                assert out["success"] and out["provider"] == "jina" and "正文" in out["content"], out["content"]
+
+                jina_status[0] = 500
+                out = await _fetch(instance, f"http://deny.test:{port}/b")
+                assert not out["success"] and "HTTP 403" in out["content"], out["content"]
+
+                before = len(jina_hits)
+                out = await _fetch(instance, "http://inside.test/c")
+                assert not out["success"] and "安全策略拦截" in out["content"], out["content"]
+                assert len(jina_hits) == before, "被拦截的地址不得交给 jina"
+        server.close()
+        jina.close()
+
+    asyncio.run(run())
+    print("ok: jina is tried when the direct probe fails, never for a refused address")
+
+
+def test_charset_from_page_when_header_has_none() -> None:
+    async def run() -> None:
+        pages = {
+            "/gbk": ("text/html", '<meta charset="gbk"><p>中文内容</p>'.encode("gbk")),
+            # 网页常声明 gb2312 却用了 GBK 才有的字（镕）
+            "/gb2312": (
+                "text/html",
+                '<meta http-equiv="Content-Type" content="text/html; charset=gb2312"><p>朱镕基</p>'.encode("gbk"),
+            ),
+            "/bad": ("text/html", '<meta charset="no-such-codec"><p>中文内容</p>'.encode("utf-8")),
+            "/badheader": ("text/html; charset=no-such-codec", "<p>中文内容</p>".encode("utf-8")),
+            "/header": ("text/html; charset=utf-8", '<meta charset="gbk"><p>中文内容</p>'.encode("utf-8")),
+            # punycode 解码是平方级的，不当作网页编码
+            "/punycode": ("text/html; charset=punycode", "<p>中文内容</p>".encode("utf-8")),
+        }
+
+        def respond(path, headers):
+            content_type, body = pages[path]
+            return 200, {"Content-Type": content_type}, body
+
+        server, port, _ = await _serve(respond)
+        async with _fake_net({"cn.test": [_PUBLIC]}):
+            for path in pages:
+                out = await _fetch(_direct_plugin(), f"http://cn.test:{port}{path}")
+                expected = "朱镕基" if path == "/gb2312" else "中文内容"
+                assert out["success"] and expected in out["content"], (path, out["content"])
+        server.close()
+
+    asyncio.run(run())
+    print("ok: charset comes from the page when the header has none")
+
+
 def main() -> None:
     import tempfile
 
@@ -1714,6 +1794,9 @@ def main() -> None:
     test_fetch_cache_byte_limit()
     test_growing_gif_canvas_is_counted()
     test_image_pixel_budget()
+    test_truncation_keeps_metadata_lines()
+    test_jina_tried_when_direct_probe_fails()
+    test_charset_from_page_when_header_has_none()
     print("\n全部冒烟测试通过")
 
 

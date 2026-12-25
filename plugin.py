@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import ipaddress
 import json
 import math
@@ -36,6 +37,7 @@ from urllib.request import getproxies, proxy_bypass
 
 import httpx
 from bs4 import BeautifulSoup
+from bs4.dammit import EncodingDetector
 from maibot_sdk import API, Field, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.config import (
     extract_plugin_config_version,
@@ -523,6 +525,24 @@ async def _read_limited(chunks: AsyncIterator[bytes], limit: int, label: str, he
     if len(buffer) > limit:
         raise FetchUrlError(f"{label}超过下载大小上限（{limit} 字节），已中止下载")
     return bytes(buffer)
+
+
+def _decode_text(data: bytes, charset: str | None, content_type: str) -> str:
+    """按响应头的 charset 解码；头里没有时用页面自己的声明（<meta charset> / XML 声明），再退回 UTF-8。"""
+    is_markup = "html" in content_type or "xml" in content_type or content_type in {"", "application/octet-stream"}
+    if not charset and is_markup:
+        # HTML 标准要求声明写在前 1024 字节内，放宽到 4 KB 容忍不规范页面。
+        # 不扫更长：bs4 的匹配在大量未闭合的 “<meta” 上是平方级的
+        charset = EncodingDetector.find_declared_encoding(data[:4096], is_html=True)
+    try:
+        codec = codecs.lookup(charset or "utf-8").name
+        if codec in {"punycode", "idna"}:  # 不是网页编码，且解码是平方级的
+            codec = "utf-8"
+        elif codec in {"gb2312", "gbk"}:  # WHATWG 编码标准：按超集解码（网页常在 gb2312 下用 GBK 字）
+            codec = "gb18030"
+        return data.decode(codec, errors="replace")
+    except (LookupError, ValueError):
+        return data.decode("utf-8", errors="replace")
 
 
 class _DeadlineConverter(MarkdownConverter):
@@ -2600,7 +2620,7 @@ class FetchUrlPlugin(MaiBotPlugin):
                 "data": await _read_limited(iterator, self._text_limit(), "页面", first_chunk),
                 "content_type": content_type,
                 "final_url": final_url,
-                "encoding": response.charset_encoding or "utf-8",
+                "encoding": response.charset_encoding,
             }
 
     async def _fetch_via_jina(self, url: str) -> str:
@@ -2623,12 +2643,12 @@ class FetchUrlPlugin(MaiBotPlugin):
             async with client.stream("GET", f"{JINA_READER_BASE}{url}", headers=headers) as response:
                 response.raise_for_status()
                 data = await _read_limited(response.aiter_bytes(), self._text_limit(), "jina 返回内容")
-                return data.decode(response.charset_encoding or "utf-8", errors="replace")
+                return _decode_text(data, response.charset_encoding, "text/plain")
 
     def _convert_page(self, probe: dict[str, Any]) -> tuple[str, dict[str, str]]:
         """解码并转换下载到的正文（阻塞实现，放到线程里跑）。"""
         content_type: str = probe["content_type"]
-        text = probe["data"].decode(probe["encoding"], errors="replace")
+        text = _decode_text(probe["data"], probe["encoding"], content_type)
         return self._text_content_to_markdown(text, content_type=content_type, base_url=probe["final_url"])
 
     async def _fetch_direct_markdown(
@@ -2659,7 +2679,7 @@ class FetchUrlPlugin(MaiBotPlugin):
                 "data": await _read_limited(response.aiter_bytes(), limit, "页面"),
                 "content_type": content_type,
                 "final_url": str(response.url),
-                "encoding": response.charset_encoding or "utf-8",
+                "encoding": response.charset_encoding,
             }
 
     @staticmethod
@@ -3132,7 +3152,13 @@ class FetchUrlPlugin(MaiBotPlugin):
 
         async with self._build_client() as client:
             started = time.monotonic()
-            probe = await self._probe_url(client, url)
+            try:
+                probe = await self._probe_url(client, url)
+            except (httpx.HTTPError, TimeoutError) as exc:
+                if not self._jina_enabled:
+                    raise
+                # 目标拒绝我们或太慢（403、超时等）时 jina 往往仍读得到。安全拦截是 FetchUrlError，不在此列
+                probe = {"kind": "defer", "content_type": "", "final_url": url, "error": exc}
             probe["elapsed"] = time.monotonic() - started
 
             if probe["kind"] == "image":
@@ -3199,6 +3225,9 @@ class FetchUrlPlugin(MaiBotPlugin):
                     "jina 抓取失败，回退本地抓取：url=%s, error=%s", url, _format_exception(exc)
                 )
 
+        if "error" in probe:
+            # 直接抓取已经失败、jina 也没拿到：报告原来的错误，不再重试
+            raise probe["error"]
         # 直接抓取的总时限扣掉探测已经用掉的部分
         time_left = self._direct_deadline() - probe.get("elapsed", 0.0)
 
@@ -3481,7 +3510,7 @@ class FetchUrlPlugin(MaiBotPlugin):
                 )
                 body = _append_alt_fetch_hint(body)
                 reason = "" if use_summarize is False else "（LLM 总结失败，已回退为截断）"
-                notice_lines[1] = f"文档总长 {total_chars} 字符；本次窗口 [{start}, {end})。"
+                notice_lines[-1] = f"文档总长 {total_chars} 字符；本次窗口 [{start}, {end})。"
                 notice_lines.append(
                     f"窗口内容超过上限 {self._max_content_length} 字符，已截断至 [{start}, {end})"
                     f"{reason}；可用 start_char={end} 继续获取后续内容。"
