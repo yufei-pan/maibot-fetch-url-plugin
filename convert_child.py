@@ -90,9 +90,12 @@ def _soft_deadline() -> Iterator[None]:
 
 
 def _normalize_image_format(fmt: str | None) -> str:
-    """规范化图片格式名（jpg -> jpeg，统一小写）。"""
+    """规范化图片格式名（jpg -> jpeg，统一小写）。
+
+    MPO 是带第二张图（预览、景深等）的 JPEG，很多手机这样拍：当静态 JPEG，不用转换时原样回传。
+    """
     normalized = str(fmt or "").strip().lower()
-    return "jpeg" if normalized == "jpg" else normalized
+    return "jpeg" if normalized in {"jpg", "mpo"} else normalized
 
 
 # --------------------------------------------------------------------------- #
@@ -315,12 +318,17 @@ def _open_image(data: bytes) -> Image.Image:
 
 
 def _has_second_frame(data: bytes) -> bool:
-    """是不是动图 / 多页图。不问总帧数：TIFF 要逐帧走完才知道，几十万帧要走很久。"""
-    with Image.open(BytesIO(data), formats=_IMAGE_FORMATS) as image:
-        try:
+    """是不是动图 / 多页图。不问总帧数：TIFF 要逐帧走完才知道，几十万帧要走很久。
+
+    第二帧读不出来（帧序错乱、索引里的第二张图被删掉了等）就当静态图，用首帧。
+    """
+    try:
+        with Image.open(BytesIO(data), formats=_IMAGE_FORMATS) as image:
+            if image.format == "MPO":  # 第二张不是下一帧
+                return False
             image.seek(1)
-        except EOFError:
-            return False
+    except Exception:  # 只有一帧时是 EOFError，坏掉的后续帧什么异常都有
+        return False
     return True
 
 
@@ -470,6 +478,8 @@ def inbound_image(
             pass  # 太慢、内存不够或各帧尺寸不一：只取首帧
         image = _open_image(data)
 
+    # 重新编码后 EXIF 不在了：先按相机方向转正
+    image = ImageOps.exif_transpose(image)
     downscaled = False
     if oversized:
         image = _resize_keep_aspect(image, max_dimension / max(image.size))
@@ -592,7 +602,7 @@ def vlm_image(
     if (
         animated_policy == "keep_animated"
         and convert_format in _ANIMATED_CAPABLE_FORMATS
-        and getattr(image, "is_animated", False)
+        and _has_second_frame(data)
     ):
         encoded = b""
         try:

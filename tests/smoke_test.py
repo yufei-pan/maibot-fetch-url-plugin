@@ -563,6 +563,82 @@ def test_animation_falls_back_to_first_frame() -> None:
     print("ok: animations that cannot be kept come back as their first frame")
 
 
+def _two_colour(size: tuple[int, int] = (300, 200)) -> Image.Image:
+    """红底，左上角一块绿：看得出有没有转过方向。"""
+    image = Image.new("RGB", size, (200, 30, 30))
+    image.paste((30, 200, 30), (0, 0, size[0] // 3, size[1] // 3))
+    return image
+
+
+def _camera_bytes(fmt: str, orientation: int = 1) -> bytes:
+    """带 EXIF 相机方向的 JPEG；fmt="MPO" 时里面还有第二张图。"""
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    second = {"save_all": True, "append_images": [Image.new("RGB", (300, 200), (30, 30, 200))]} if fmt == "MPO" else {}
+    buffer = BytesIO()
+    _two_colour().save(buffer, format=fmt, exif=exif.tobytes(), **second)
+    return buffer.getvalue()
+
+
+def _broken_second_frames() -> dict[str, bytes]:
+    """首帧完好、第二帧读不出来的三种图。"""
+    frames = [Image.new("RGB", (64, 48), (index * 90, 10, 200)) for index in range(3)]
+    animations = {}
+    for fmt in ("PNG", "GIF"):
+        buffer = BytesIO()
+        frames[0].save(buffer, format=fmt, save_all=True, append_images=frames[1:], duration=90)
+        animations[fmt] = buffer.getvalue()
+    png = animations["PNG"]
+    control = png.index(b"fcTL", png.index(b"fcTL") + 4)  # 第二帧的控制块：把它的序号改乱
+    body = b"fcTL" + struct.pack(">I", 9) + png[control + 8 : control + 30]
+    gif = animations["GIF"]
+    descriptor = gif.index(b"\x21\xf9", gif.index(b"\x21\xf9") + 2)  # 第二帧从这里起只剩半个
+    descriptor = gif.index(b"\x2c", descriptor)
+    mpo = _camera_bytes("MPO")
+    return {
+        "png": png[:control] + body + struct.pack(">I", zlib.crc32(body)) + png[control + 34 :],
+        "gif": gif[:descriptor] + b"\x2c\0\0",
+        "jpeg": mpo[: mpo.index(b"\xff\xd9\xff\xd8") + 2],  # 索引里写着两张，第二张被删掉了
+    }
+
+
+def test_broken_later_frame_does_not_fail_the_picture() -> None:
+    """R1-8：后面的帧读不出来，用首帧。"""
+    for fmt, data in _broken_second_frames().items():
+        info, body = _child("inbound_image", data, **_INBOUND)
+        assert (info["converted"], info["format"], info["animated"], body) == (False, fmt, False, b""), (fmt, info)
+        for task, options in (("inbound_image", {**_INBOUND, "max_dimension": 32}), ("vlm_image", _VLM)):
+            info, body = _child(task, data, **options)
+            with Image.open(BytesIO(body)) as img:
+                assert getattr(img, "n_frames", 1) == 1 and img.width == info["width"], (fmt, task, info)
+    print("ok: a broken later frame leaves the first frame")
+
+
+def test_camera_rotation_survives_reencoding() -> None:
+    """R1-9：重新编码后 EXIF 没了，像素要先按相机方向转正（6 = 顺时针 90 度）。"""
+    for fmt in ("JPEG", "MPO"):
+        data = _camera_bytes(fmt, orientation=6)
+        info, body = _child("inbound_image", data, **{**_INBOUND, "max_dimension": 128})
+        assert (info["width"], info["height"]) == (85, 128), (fmt, info)
+        with Image.open(BytesIO(body)) as img:
+            top_right, top_left = img.convert("RGB").getpixel((80, 5)), img.convert("RGB").getpixel((5, 5))
+        assert top_right[1] > 150 and top_left[0] > 150, (fmt, top_right, top_left)
+    print("ok: a re-encoded photo keeps the camera's rotation")
+
+
+def test_jpeg_with_a_second_picture_is_a_still() -> None:
+    """R1-10：MPO（很多手机的照片）按静态 JPEG 处理：不用转换时原样回传，转换时只有首图。"""
+    data = _camera_bytes("MPO", orientation=6)
+    info, body = _child("inbound_image", data, **_INBOUND)
+    assert (info["converted"], info["format"], info["animated"], body) == (False, "jpeg", False, b""), info
+    info, body = _child("vlm_image", data, **_VLM)
+    with Image.open(BytesIO(body)) as img:
+        assert getattr(img, "n_frames", 1) == 1 and img.size == (200, 300), img.size
+    assert info["source"]["format"] == "jpeg"
+    assert _child("image_info", data)[0]["format"] == "jpeg"
+    print("ok: a JPEG carrying a second picture is treated as a still JPEG")
+
+
 def test_alt_text_regex_and_sanitize() -> None:
     markdown = '前文 ![old alt](https://example.com/a.png "标题") 后文 ![](relative/b.jpg)'
     matches = list(fetch_plugin._MD_IMAGE_RE.finditer(markdown))
