@@ -2298,7 +2298,10 @@ def test_compressed_answers_are_bounded() -> None:
     """FN1、FC1：套了两层的压缩、重定向的正文、一层压缩的大正文，都不在插件进程里膨胀。"""
     packer = zlib.compressobj(9, zlib.DEFLATED, 31)
     single = b"".join(packer.compress(bytes(1 << 20)) for _ in range(60)) + packer.flush()
-    encodings = {"/twice": "gzip, gzip", "/br": "br", "/zstd": "ZSTD", "/none": "none", "/utf8": "UTF-8"}
+    refused = {"/twice": "gzip, gzip", "/two": "deflate, gzip", "/br": "br", "/zstd": "ZSTD", "/gzip-br": "gzip, br"}
+    # RO-4：只有一层压缩、旁边写着别的东西的照样接受
+    one_gzip = {"/aws": "gzip,aws-chunked", "/trailing": "gzip,", "/identity": "gzip, identity"}
+    encodings = {**refused, **one_gzip, "/none": "none", "/utf8": "UTF-8"}
     seen: list[str] = []
 
     async def on_client(reader, writer):
@@ -2319,7 +2322,7 @@ def test_compressed_answers_are_bounded() -> None:
                     writer.write(b"Content-Length: %d\r\n\r\n" % len(twice) + twice)
                 elif path in encodings:
                     extra = f"Content-Encoding: {encodings[path]}\r\n"
-                    body = twice if path == "/twice" else body
+                    body = twice if path == "/twice" else gzip.compress(body) if path in one_gzip else body
                 elif path == "/once":
                     extra, body = "Content-Encoding: gzip\r\n", single
                 writer.write(f"HTTP/1.1 200 X\r\nContent-Type: text/html\r\n{extra}".encode())
@@ -2340,7 +2343,7 @@ def test_compressed_answers_are_bounded() -> None:
                 for path in ("/hop", "/hop-twice", *encodings, "/once"):
                     watched = await _watched(_fetch(instance, f"http://{host}:{port}{path}"))
                     content = watched.result["content"]
-                    if path in ("/twice", "/br", "/zstd"):
+                    if path in refused:
                         assert not watched.result["success"] and "不接受的内容编码" in content, (path, content[:300])
                     elif path == "/once":  # 60 KB 解出 60 MB：读到 4 MB 就停
                         assert "正文超过 4194304 字节" in content, content[:300]
@@ -2351,7 +2354,7 @@ def test_compressed_answers_are_bounded() -> None:
         assert all("accept-encoding: gzip, deflate\r\n" in head for head in seen), seen[0]
 
     asyncio.run(run())
-    print("ok: stacked encodings refused, redirect bodies dropped, one gzip layer bounded")
+    print("ok: stacked encodings refused, one gzip among other names read, redirect bodies dropped, gzip bounded")
 
 
 def test_gzip_followed_by_zeros_ends_with_the_stream() -> None:

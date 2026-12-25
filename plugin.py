@@ -451,14 +451,15 @@ async def _check_response(response: httpx.Response) -> None:
         response.headers.pop("content-encoding", None)
         return
     codings = [item.strip().lower() for item in response.headers.get_list("content-encoding", split_commas=True)]
-    # 套两层压缩时几百字节就能解出几 GB；br 与 zstd 没有请求过，解压也不限大小。
-    # 其余的名字（有的服务器误写成 none、utf-8）httpx 一律当作没有压缩
-    if len(codings) > 1 or codings[:1] in (["br"], ["zstd"]):
+    packed = [coding for coding in codings if coding in ("gzip", "deflate")]
+    # 套两层压缩时几百字节就能解出几 GB；br 与 zstd 没有请求过，解压也不限大小。其余的名字（identity、
+    # aws-chunked，有的服务器误写的 none、utf-8）与空项都不是压缩，httpx 一样当作没有
+    if len(packed) > 1 or {"br", "zstd"} & set(codings):
         raise httpx.DecodingError(
             f"不接受的内容编码：{_clip(', '.join(codings), _MAX_FIELD_CHARS)}", request=response.request
         )
-    if codings in (["gzip"], ["deflate"]):
-        response.stream = _Unpack(response.stream, codings[0])
+    if packed:
+        response.stream = _Unpack(response.stream, packed[0])
         del response.headers["content-encoding"]  # 已经在这里解了，httpx 不用再解
 
 
