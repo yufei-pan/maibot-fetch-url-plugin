@@ -26,7 +26,7 @@ import time
 import zlib
 from base64 import b64encode
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
@@ -403,40 +403,49 @@ class _GuardedTransport(httpx.AsyncBaseTransport):
             await transport.aclose()
 
 
-class _Unpack(httpx.AsyncByteStream):
-    """gzip / deflate 由这里解：一次最多解出 ``_UNPACK_PIECE``，压缩流一结束就结束。
+class _Body(httpx.AsyncByteStream):
+    """响应正文经这里交给 httpx：每一块之后让事件循环做别的事，gzip / deflate 也在这里解。
 
-    httpx 自带的解码器一次解出多少没有上限，压缩流结束后的字节还全部攒着、每来一块整个复制一遍：一小段 gzip
-    后面跟没完没了的零，事件循环几十秒里几乎一直在忙。
+    让出是因为网络上一次读到的内容里可能有上万个单字节的分块，中间没有一次真正的等待。自己解压是因为 httpx
+    的解码器一次解出多少没有上限，压缩流结束后的字节还全部攒着、每来一块整个复制一遍：一小段 gzip 后面跟没完
+    没了的零，事件循环几十秒里几乎一直在忙。这里一次最多解出 ``_UNPACK_PIECE``，压缩流一结束就结束。
     """
 
     def __init__(self, stream: httpx.AsyncByteStream, coding: str) -> None:
         self._stream = stream
-        self._coding = coding
+        # 31：带 gzip 头；MAX_WBITS：带 zlib 头的 deflate；coding 为空时原样交出
+        wbits = {"gzip": 31, "deflate": zlib.MAX_WBITS}.get(coding)
+        self._decompressor = None if wbits is None else zlib.decompressobj(wbits)
+        self._try_raw = coding == "deflate"
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
-        # 31：带 gzip 头；MAX_WBITS：带 zlib 头的 deflate
-        decompressor = zlib.decompressobj(31 if self._coding == "gzip" else zlib.MAX_WBITS)
-        try_raw = self._coding == "deflate"
         async for chunk in self._stream:
-            while True:
-                try:
-                    piece = decompressor.decompress(chunk, _UNPACK_PIECE)
-                except zlib.error as exc:
-                    if not try_raw:
-                        raise httpx.DecodingError(str(exc)) from exc
-                    # 有的服务器发的 deflate 不带 zlib 头；httpx 也是第一块解不开就换成这种再试
-                    decompressor, try_raw = zlib.decompressobj(-zlib.MAX_WBITS), False
-                    continue
-                try_raw = False
-                if piece:
-                    yield piece
-                    await asyncio.sleep(0)  # 网络上的一小块可能解出几十 MB：两次之间让别的事先做
-                if decompressor.eof:
-                    return
-                chunk = decompressor.unconsumed_tail
-                if not chunk and len(piece) < _UNPACK_PIECE:  # 解满了的话，里面可能还有
-                    break
+            for piece in self._pieces(chunk):
+                yield piece
+                await asyncio.sleep(0)
+            if self._decompressor is not None and self._decompressor.eof:
+                return  # 后面的字节不留，也不再等
+
+    def _pieces(self, chunk: bytes) -> Iterator[bytes]:
+        """网络上的一块 → 要交出的内容。解压时每解一次给一段（可能是空的）。"""
+        if self._decompressor is None:
+            yield chunk
+            return
+        while True:
+            try:
+                piece = self._decompressor.decompress(chunk, _UNPACK_PIECE)
+            except zlib.error as exc:
+                if not self._try_raw:
+                    raise httpx.DecodingError(str(exc)) from exc
+                # 有的服务器发的 deflate 不带 zlib 头；httpx 也是第一块解不开就换成这种再试
+                self._decompressor, self._try_raw = zlib.decompressobj(-zlib.MAX_WBITS), False
+                continue
+            self._try_raw = False
+            yield piece
+            chunk = self._decompressor.unconsumed_tail
+            # 解满了的话，解压器里可能还有没交出的
+            if self._decompressor.eof or (not chunk and len(piece) < _UNPACK_PIECE):
+                return
 
     async def aclose(self) -> None:
         await self._stream.aclose()
@@ -458,8 +467,8 @@ async def _check_response(response: httpx.Response) -> None:
         raise httpx.DecodingError(
             f"不接受的内容编码：{_clip(', '.join(codings), _MAX_FIELD_CHARS)}", request=response.request
         )
+    response.stream = _Body(response.stream, packed[0] if packed else "")
     if packed:
-        response.stream = _Unpack(response.stream, packed[0])
         del response.headers["content-encoding"]  # 已经在这里解了，httpx 不用再解
 
 

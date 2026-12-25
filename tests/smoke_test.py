@@ -2435,6 +2435,32 @@ def test_gzip_and_deflate_come_out_whole() -> None:
     print("ok: gzip and deflate answers come out whole")
 
 
+def test_answers_in_single_bytes_do_not_stall_the_loop() -> None:
+    """RO-3：一次读到上万个单字节的分块，每块之后都让事件循环做别的事。"""
+    body = b"".join(b"1\r\n%c\r\n" % byte for byte in b"x" * 100_000) + b"0\r\n\r\n"
+
+    async def on_client(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n")
+        writer.write(b"Connection: close\r\n\r\n" + body)
+        with contextlib.suppress(ConnectionError):
+            await writer.drain()
+        writer.close()
+
+    async def run() -> None:
+        server = await asyncio.start_server(on_client, _PUBLIC, 0)
+        port = server.sockets[0].getsockname()[1]
+        async with _fake_net({"byte.test": [_PUBLIC]}):
+            watched = await _watched(_all(*(_fetch(_direct_plugin(), f"http://byte.test:{port}/") for _ in range(3))))
+        server.close()
+        for result in watched.result:
+            assert result["success"] and result["total_chars"] == 100_000, result["content"][:300]
+        assert watched.stall < 0.25, watched.stall
+        print(f"ok: answers in single bytes keep the loop turning (longest stall {watched.stall:.2f}s)")
+
+    asyncio.run(run())
+
+
 def test_long_text_is_cut_with_a_note() -> None:
     async def run() -> None:
         page = "<h1>开头</h1>" + "<p>正文</p>" * 5000
