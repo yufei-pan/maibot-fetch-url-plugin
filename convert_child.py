@@ -34,7 +34,7 @@ _limits: dict[str, int] = {}
 _IMAGE_TASKS = ("inbound_image", "vlm_image", "image_info")
 
 # 抓来的图片只按这些格式打开，别的和“不是图片”一样报错。Pillow 解码 EPS（也可以藏在 IPTC 文件里）是调用外部的
-# Ghostscript 执行里面的 PostScript。MPO（带第二张图的 JPEG）经 JPEG 认出来。由 load_libraries 填写
+# Ghostscript 执行里面的 PostScript，而且它继承子进程的标准输出，脚本能替子进程写出整个回答。MPO（带第二张图的 JPEG）经 JPEG 认出来。由 load_libraries 填写
 _IMAGE_FORMATS: list[str] = []
 
 # 直接抓取图片（入站 content_items）的质量搜索 / 尺寸缩放迭代上限
