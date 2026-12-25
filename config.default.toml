@@ -12,13 +12,14 @@ config_version = "1.9.0"
 # always_visible_for_planner = false
 
 [fetch]
-# 直接抓取 URL 的 HTTP 超时时间（秒）
+# 直接抓取 URL 的单次读写超时（秒）；一次直接抓取的总时限为它的 2 倍，最多 45 秒
 # timeout = 15.0
 # 抓取内容时使用的代理地址（例如 "http://127.0.0.1:7890"）；留空表示不使用代理
+# 经代理时域名由代理解析，内网拦截只能在发出前按本机解析结果检查一次
 proxy = ""
 # 抓取时使用的 User-Agent（留空则使用内置 Chrome 风格 UA）
 # user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-# 单次下载的最大字节数（默认 64 MB），超过即中止并报错
+# 单次下载的最大字节数（默认 64 MB），超过即中止并报错；网页 / 文本正文另有 4 MB 上限
 # max_download_size = 67108864
 # 是否允许抓取内网 / 环回 / 保留地址。默认关闭（SSRF 防护），仅在确有需要时开启
 # allow_private_networks = false
@@ -36,7 +37,7 @@ cookies = ""
 # enabled = true
 # 缓存条目存活时间（秒），默认 30 分钟；0 表示关闭 TTL（等同关闭缓存）
 # ttl_seconds = 1800
-# 内存中最多保留的缓存条目数，超出时淘汰最久未使用的条目
+# 内存中最多保留的缓存条目数，超出时淘汰最久未使用的条目（缓存总大小另有 128 MB 上限）
 # max_entries = 128
 
 [jina]
@@ -131,4 +132,5 @@ api_key = ""
 # 目标格式为 jpeg（无法承载动画）时 keep_animated 自动退化为首帧
 # animated_policy = "keep_animated"
 # 保留动画时的帧数上限，超过则退化为首帧静态图；0 表示不限制
+# （各帧像素合计超过约 8900 万时同样只取首帧，与本项无关）
 # max_animation_frames = 512

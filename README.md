@@ -23,6 +23,16 @@
 | PDF       | jina Reader 转 Markdown；jina 不可用时回退 pypdf 本地提取文本      |
 | HTML / 文本 | jina Reader（默认）或本地 markdownify            |
 
+开启 jina 时，直接访问目标失败（HTTP 错误、超时、连接失败）也会改用 jina 抓取；被内网拦截的地址不会交给 jina。
+
+### 内网拦截与资源上限
+
+- **内网拦截**：每一跳（含重定向与网页内嵌图）只解析一次域名，全部结果须为公网地址，并直接连接核验过的地址，证书仍按域名校验。同一域名有多个地址时逐个尝试，IPv4 在前。经代理（`fetch.proxy` 或 `HTTP(S)_PROXY`）时域名由代理解析，这里只能在发出前按本机解析结果检查一次
+- **时限**：一次直接抓取（含重定向与整个正文）最长 30 秒（`fetch.timeout` 的 2 倍，最多 45 秒）
+- **大小**：网页 / 文本 / jina 正文 4 MB；图片与 PDF 为 `fetch.max_download_size`（默认 64 MB）；抓取缓存总量 128 MB
+- **图片**：超过约 8900 万像素拒绝；动图各帧像素合计超过时只取首帧（原样回传的图片不受影响）
+- **HTML 转换**：超过 15 秒或嵌套过深时返回纯文本
+
 
 ### 直接抓取图片（入站 content_items）
 
@@ -72,7 +82,7 @@
 | 配置项                                      | 默认值               | 说明                             |
 | ---------------------------------------- | ----------------- | ------------------------------ |
 | `plugin.always_visible_for_planner`      | false             | 让 `fetch_url` 始终对 Planner 可见（无需 `tool_search`）；**修改后需重新加载插件** |
-| `fetch.timeout`                          | 15                | 直接抓取超时（秒）                      |
+| `fetch.timeout`                          | 15                | 直接抓取单次读写超时（秒）；总时限为 2 倍、最多 45 秒 |
 | `fetch.user_agent`                       | Chrome 风格 UA    | 抓取时使用的 User-Agent              |
 | `fetch.proxy`                            | （空）               | 代理地址，如 `http://127.0.0.1:7890` |
 | `fetch.cookies` / `fetch.domain_cookies` | （空）               | 全局 / 按域名 Cookie                |
@@ -174,7 +184,8 @@ API 对单张图片的文字描述会调用 VLM，不受 `alt_text.max_images` �
 ## 测试
 
 ```bash
-# 离线冒烟测试（不需要 MaiBot Host）
+# 离线冒烟测试（不需要 MaiBot Host；网络测试只用本机 127.0.0.1 / 127.0.0.2，需要 Linux）
+# TLS 测试另需 trustme，未安装时跳过
 cd maibot-fetch-url-plugin
 PYTHONPATH=<maibot-plugin-sdk 路径> python tests/smoke_test.py
 ```
