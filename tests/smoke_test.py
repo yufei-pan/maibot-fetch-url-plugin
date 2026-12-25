@@ -2707,21 +2707,32 @@ def test_long_addresses_are_cut_in_every_result() -> None:
 
 
 def test_queue_wait_says_so() -> None:
-    """R1-3：只是没排到的转换，不说页面超出了上限。"""
+    """R1-3、H1-3：时间主要花在排队上的转换（没排到，或排到时已经所剩无几），不说页面超出了上限。"""
 
-    async def run() -> None:
+    async def stuck(*_args) -> None:
+        await asyncio.sleep(10)
+
+    async def message(free_after: float | None) -> str:
         instance = _direct_plugin()
         instance._child_slots = asyncio.Semaphore(0)
-        with _patched("_CHILD_WALL_SECONDS", 0.2):
-            try:
-                await instance._run_child("page", b"x")
-            except fetch_plugin.FetchUrlError as exc:
-                assert "排队超时" in str(exc) and "超出上限" not in str(exc), exc
-            else:
-                raise AssertionError("应当超时")
+        instance._talk_to_child = stuck  # type: ignore[method-assign]  # 只看时间花在哪里
+        if free_after is not None:
+            asyncio.get_running_loop().call_later(free_after, instance._child_slots.release)
+        try:
+            await instance._run_child("page", b"x")
+        except fetch_plugin.FetchUrlError as exc:
+            return str(exc)
+        raise AssertionError("应当超时")
+
+    async def run() -> None:
+        with _patched("_CHILD_WALL_SECONDS", 1.0):
+            never, late, early = await _all(message(None), message(0.8), message(0.2))
+        for text in (never, late):
+            assert "排队超时" in text and "超出上限" not in text, text
+        assert "超出上限" in early and "排队" not in early, early
 
     asyncio.run(run())
-    print("ok: a conversion that only waited says so")
+    print("ok: a conversion that mostly waited says so")
 
 
 def test_first_frame_has_a_note() -> None:

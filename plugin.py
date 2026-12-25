@@ -1983,13 +1983,14 @@ class FetchUrlPlugin(MaiBotPlugin):
 
         超出上限、出错、起不来或排队超时都抛 ``FetchUrlError``。取消本协程会结束子进程。
         """
-        started = False
+        queued, started = time.monotonic(), 0.0
         try:
             async with asyncio.timeout(_CHILD_WALL_SECONDS), self._child_slots:
-                started = True
+                started = time.monotonic()
                 answer, result = await self._talk_to_child(task, data, options)
         except TimeoutError:
-            if not started:  # 一直没轮到：不是这个页面的问题
+            # 时间主要花在排队上（一直没轮到，或等得比跑得还久）：不是这个页面的问题
+            if not started or started - queued > time.monotonic() - started:
                 self.ctx.logger.warning("转换排队超时：task=%s", task)
                 raise FetchUrlError("别的内容还在转换，这一次排队超时，请稍后再试") from None
             answer = {"over_limit": True}
