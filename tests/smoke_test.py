@@ -2527,13 +2527,14 @@ def test_gzip_and_deflate_come_out_whole() -> None:
     """解压改由插件做以后，gzip、带头和不带头的 deflate 解出来的正文与原文一字不差。"""
     text = "".join(f"line {number} of an ordinary page\n" for number in range(20_000))  # 要解很多次
     body = text.encode()
+    # 比一次解出的量多一个字节，又压得很小：解满一次时输入已经吃完，最后那个字节还在解压器里
+    over = b"x" * (fetch_plugin._UNPACK_PIECE + 1)
     packed = {
         "/gzip": ("gzip", gzip.compress(body)),
         "/capitals": ("GZip", gzip.compress(body)),
         "/deflate": ("deflate", zlib.compress(body)),
         "/raw": ("deflate", zlib.compress(body)[2:-4]),
-        # 比一次解出的量多一个字节：输入已经吃完，最后这个字节还在解压器里
-        "/just-over": ("deflate", zlib.compress(body[: fetch_plugin._UNPACK_PIECE + 1])[2:-4]),
+        "/just-over": ("deflate", zlib.compress(over)[2:-4]),
         "/broken": ("gzip", b"not gzip at all"),
     }
 
@@ -2551,7 +2552,7 @@ def test_gzip_and_deflate_come_out_whole() -> None:
                 if path == "/broken":
                     assert not out["success"] and "DecodingError" in out["content"], out["content"][:300]
                 else:
-                    expected = text[: fetch_plugin._UNPACK_PIECE + 1] if path == "/just-over" else text
+                    expected = over.decode() if path == "/just-over" else text
                     assert out["success"] and out["content"].endswith("\n\n" + expected), (path, out["content"][:300])
         server.close()
 
