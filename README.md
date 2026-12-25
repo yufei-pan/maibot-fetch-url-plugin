@@ -33,24 +33,24 @@
 
 ### 恶意内容与上限
 
-网址谁都能发，内容由网页的主人决定。下载来的网页、PDF 与图片不在插件进程里解析：每次转换启动一个子进程（`convert_child.py`，约 0.1 秒），由操作系统限制它的时间和内存，全插件同时最多两个。再怪的内容最多让这一次抓取失败，不影响机器人和其他插件。
+网址谁都能发，内容由网页的主人决定。下载来的网页、PDF 与图片不在插件进程里解析：每次转换启动一个子进程（`convert_child.py`，约 0.1 秒），由操作系统限制它的时间和内存，全插件同时最多两个。怪内容在转换时最多让这一次抓取失败，不影响机器人和其他插件。下载与解压在插件进程里：gzip / deflate 一次只解一小段，每收到一块都让别的事先做。
 
-碰到上限时尽量给出有用的结果，并在返回内容里说明（文本是一行「注意：……」，API 的 `metadata.note` 是同一句）：
+碰到上限时尽量给出有用的结果。正文只取了开头、只读到部分页、只给了纯文本或图片只取了首帧时，返回内容里有一行「注意：……」，API 的 `metadata.note` 是同一句。
 
 | 上限 | 数值 | 超过时 |
 | --- | --- | --- |
 | 网页 / 文本 / jina 正文 | 4 MB | 只取开头 |
 | 图片、PDF | `fetch.max_download_size`（默认 64 MB） | 报错 |
-| 一次直接抓取（含重定向与整个正文） | `fetch.timeout` 的 2 倍，最多 45 秒（默认 30 秒） | 报错；开启 jina 且不是图片时改用 jina |
+| 一次直接抓取（含重定向与整个正文） | `fetch.timeout` 的 2 倍，最多 45 秒（默认 30 秒） | 报错（大图片、大 PDF 在慢网络上下载不完也是）；开启 jina 且不是图片时改用 jina |
 | jina | `jina.timeout`（默认 30 秒，整次请求） | 改用本地抓取 |
 | 转换 | 15 秒 | 网页给纯文本，PDF 给已读完的页，动图给首帧 |
 | 转换后的正文 | 约 419 万字符 | 只取开头 |
-| 转换子进程 | 30 秒 CPU、1.5 GB 内存、连排队 45 秒 | 报错「页面转换超出上限」 |
-| 标题、摘要、发布时间、内容类型 / 网址 | 300 / 2000 字符 | 截断 |
+| 转换子进程 | 30 秒 CPU、1.5 GB 内存、连排队 45 秒 | 报错「页面 / 图片转换超出上限」；一直没排到则报排队超时 |
+| 标题、摘要、发布时间、内容类型 / 网址 | 300 / 2000 字符 | 截断（前者还把换行与连续空白并成一个空格） |
 | 抓取缓存 | 128 MB | 淘汰最久未用的 |
 
 - 普通内容离上限很远：1 MB 的文章转换约 1 秒，1.08 亿像素的手机照片约 3 秒。
-- 只向服务器要 gzip 与 deflate；套了多层压缩的响应会被拒绝，重定向自带的正文直接丢弃。
+- 只向服务器要 gzip 与 deflate；套了两层压缩的响应与 br、zstd 会被拒绝，重定向自带的正文直接丢弃。
 - Windows 没有对应的系统接口，子进程只受 15 秒与 45 秒两个时限约束；macOS 不支持其中的内存上限。
 
 ### 直接抓取图片（入站 content_items）
@@ -58,6 +58,8 @@
 - 格式在 `acceptable_formats` 内 **且** 体积 ≤ `max_image_size`（默认 16 MB）**且** 最长边 ≤ `max_dimension`（默认 4096 px）→ 原样回传
 - 超过 `max_image_size` 或 `max_dimension` → **无论格式** 均按 `convert_format`（默认 webp）、`quality_start` 预处理编码，以 `max_image_size` 为体积目标，并预缩到 `max_dimension`
 - 不支持格式（如 BMP）→ 同上，始终预处理编码
+- 只认 JPEG、PNG、GIF、WEBP、BMP、TIFF、AVIF（要 Pillow 带 AVIF）与 ICO；别的格式（如 EPS、PSD、JPEG 2000）按“不是图片”报错
+- 重新编码时按相机方向转正。带第二张图的 JPEG（MPO，很多手机这样拍）当静态 JPEG；后面的帧读不出来的图用首帧
 
 ### VLM alt 图片压缩（`[alt_text.image]`，仅网页内嵌图送 VLM 描述）
 
@@ -76,8 +78,8 @@
 
 替换优先级：**VLM 描述 > jina 生成的 alt（需配置 `jina.api_key` 且开启 `with_generated_alt`）> 网页原始 alt**。
 
-- 页面图片多于 `max_images`（默认 **0**，即关闭）时，按 HEAD `Content-Length` 排序优先描述**最大**的几张（跳过最短边小于 `min_dimension` 的图标 / Logo）
-- 关闭 VLM 时仍保留 jina / 原始 alt，并为每张图的 alt 追加提示：`You can call fetch_url again to obtain this image.`（可再调 `fetch_url` 拉取原图）
+- `max_images` 默认 **0**，即关闭。打开后取正文里前 50 张不同的图片，按 HEAD `Content-Length` 排序优先描述**最大**的几张（跳过最短边小于 `min_dimension` 的图标 / Logo）
+- 关闭 VLM 时仍保留 jina / 原始 alt，并为前 50 张图的 alt 追加提示：`You can call fetch_url again to obtain this image.`（可再调 `fetch_url` 拉取原图）
 - 送入 VLM 前**始终**经体积估算单次压缩管道转码（由独立的 `[alt_text.image]` 配置，默认 WebP、目标 1 MB、最长边 2048 px）
 - 描述结果以图片内容 sha256 为键持久缓存在 `data/alt_text_cache.json`（LRU，默认 1024 条），重复抓取不再消耗 VLM 调用
 - VLM 任务未配置时自动跳过，保留 jina / 原始 alt
@@ -187,7 +189,7 @@ API **不会**向 Maisaka 上下文追加内容；调用方只使用返回值。
 - Host 级调用失败可能返回 `{success: False, error: ...}`，不含 `content`；
 - 抓取处理函数的软失败返回 `{success: False, content: "抓取失败：…"}`。
 
-内容被截短或没能完整转换时，`metadata.note` 里有一句说明；没有这个键表示内容完整。
+下载或转换碰到上限（只取了开头、只读到部分页、只给了纯文本、动图只取了首帧）时，`metadata.note` 里有一句说明。窗口超过 `max_content_length` 而被截断或总结的情况看 `processed`，不写 `note`。
 
 API 对单张图片的文字描述会调用 VLM，不受 `alt_text.max_images` 限制；该配置只控制网页内嵌图片的 alt 文本替换数量。
 
