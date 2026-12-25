@@ -633,15 +633,26 @@ def test_broken_later_frame_does_not_fail_the_picture() -> None:
 
 
 def test_camera_rotation_survives_reencoding() -> None:
-    """R1-9：重新编码后 EXIF 没了，像素要先按相机方向转正（6 = 顺时针 90 度）。"""
-    for fmt in ("JPEG", "MPO"):
-        data = _camera_bytes(fmt, orientation=6)
-        info, body = _child("inbound_image", data, **{**_INBOUND, "max_dimension": 128})
-        assert (info["width"], info["height"]) == (85, 128), (fmt, info)
-        with Image.open(BytesIO(body)) as img:
-            top_right, top_left = img.convert("RGB").getpixel((80, 5)), img.convert("RGB").getpixel((5, 5))
-        assert top_right[1] > 150 and top_left[0] > 150, (fmt, top_right, top_left)
-    print("ok: a re-encoded photo keeps the camera's rotation")
+    """R1-9：重新编码后 EXIF 没了，像素要先按相机方向转正（6 = 顺时针 90 度）。
+
+    H2-1：EXIF 里有 Pillow 写不回去的标签（ResolutionUnit 记成了文字）的照片也照样转正，不能整张失败。
+    """
+    entries = struct.pack("<HHIHH", 0x0112, 3, 1, 6, 0) + struct.pack("<HHI4s", 0x0128, 2, 4, b"abc\0")
+    odd = BytesIO()
+    _two_colour().save(odd, format="JPEG", exif=b"Exif\0\0II*\0" + struct.pack("<IH", 8, 2) + entries + bytes(4))
+    cases = {fmt: _camera_bytes(fmt, orientation=6) for fmt in ("JPEG", "MPO")} | {"odd tag": odd.getvalue()}
+    for name, data in cases.items():
+        for task, options, size in (
+            ("inbound_image", {**_INBOUND, "max_dimension": 128}, (85, 128)),
+            ("vlm_image", _VLM, (200, 300)),
+        ):
+            body = _child(task, data, **options)[1]
+            with Image.open(BytesIO(body)) as img:
+                assert img.size == size, (name, task, img.size)
+                rgb = img.convert("RGB")
+            top_right, top_left = rgb.getpixel((size[0] - 5, 5)), rgb.getpixel((5, 5))
+            assert top_right[1] > 150 and top_left[0] > 150, (name, task, top_right, top_left)
+    print("ok: a re-encoded photo keeps the camera's rotation, odd EXIF tags or not")
 
 
 def test_jpeg_with_a_second_picture_is_a_still() -> None:

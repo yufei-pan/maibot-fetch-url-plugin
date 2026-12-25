@@ -371,6 +371,18 @@ def _coerce_rgb_like(image: Image.Image) -> Image.Image:
     return image.convert("RGBA" if "A" in image.getbands() else "RGB")
 
 
+def _transpose_by_exif(image: Image.Image) -> Image.Image:
+    """按相机方向把像素转正。
+
+    原图的 EXIF 本来就不进结果，先从 info 里摘掉：exif_transpose 会把它写回去，里面有写不回去的标签
+    （例如 ResolutionUnit 记成了文字）时整张图就失败了。方向在摘掉之前读出来，Pillow 记着。
+    """
+    image.getexif()
+    for key in ("exif", "Raw profile type exif"):
+        image.info.pop(key, None)
+    return ImageOps.exif_transpose(image)
+
+
 def _resize_keep_aspect(image: Image.Image, factor: float) -> Image.Image:
     """按比例缩小图片，保持纵横比，最小边长 16 像素。"""
     new_width = max(16, round(image.width * factor))
@@ -499,7 +511,7 @@ def inbound_image(
         image = _open_image(data)
 
     # 重新编码后 EXIF 不在了：先按相机方向转正
-    image = ImageOps.exif_transpose(image)
+    image = _transpose_by_exif(image)
     downscaled = False
     if oversized:
         image = _resize_keep_aspect(image, max_dimension / max(image.size))
@@ -636,7 +648,7 @@ def vlm_image(
         image = _open_image(data)
 
     # EXIF 方向必须先转正：转码后 EXIF 会丢失
-    image = ImageOps.exif_transpose(image)
+    image = _transpose_by_exif(image)
     image = _flatten_for_jpeg(image) if convert_format == "jpeg" else _coerce_rgb_like(image)
     if max(image.size) > max_dimension:
         image = _resize_keep_aspect(image, max_dimension / max(image.size))
