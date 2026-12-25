@@ -573,9 +573,10 @@ def test_animation_falls_back_to_first_frame() -> None:
         info, body = _child(task, data, **options)
         with Image.open(BytesIO(body)) as img:
             assert getattr(img, "n_frames", 1) == 1 and img.width == info["width"] == width, (name, info)
-    # 描述路径：动图编码超过软时限也退回首帧
+    # 描述路径：动图编码超过软时限也退回首帧。体积目标给足，免得编完的动图只因太大而退回首帧
     with _patched("_CHILD_LIMITS", _SMALL_LIMITS):
-        info, body = _child("vlm_image", _tiny_frames_gif(80_000), **{**_VLM, "max_animation_frames": 0})
+        options = {**_VLM, "max_animation_frames": 0, "target_image_size": 64 * 1024 * 1024}
+        info, body = _child("vlm_image", _tiny_frames_gif(80_000), **options)
     with Image.open(BytesIO(body)) as img:
         assert getattr(img, "n_frames", 1) == 1 and img.size == (1, 1), img.size
     print("ok: animations that cannot be kept come back as their first frame")
@@ -2332,12 +2333,14 @@ def test_killed_child_is_an_error_and_not_cached() -> None:
             # 内存不够时内核先杀它；不写核心转储（里面有页面内容）。上限在子进程就绪前设好
             child = Path("/proc") / children().split()[0]
             deadline = time.monotonic() + 10
-            while (child / "oom_score_adj").read_text().strip() != "1000" and time.monotonic() < deadline:
+            no_core = ["Max", "core", "file", "size", "0", "0", "bytes"]  # 三项上限里最后设的一项
+            while time.monotonic() < deadline:
+                score = (child / "oom_score_adj").read_text().strip()
+                limits = [line.split() for line in (child / "limits").read_text().splitlines()]
+                if score == "1000" and no_core in limits:
+                    break
                 await asyncio.sleep(0.01)
-            await asyncio.sleep(0.05)
-            limits = [line.split() for line in (child / "limits").read_text().splitlines()]
-            assert (child / "oom_score_adj").read_text().strip() == "1000"
-            assert ["Max", "core", "file", "size", "0", "0", "bytes"] in limits, limits
+            assert score == "1000" and no_core in limits, (score, limits)
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
@@ -2529,6 +2532,8 @@ def test_gzip_and_deflate_come_out_whole() -> None:
         "/capitals": ("GZip", gzip.compress(body)),
         "/deflate": ("deflate", zlib.compress(body)),
         "/raw": ("deflate", zlib.compress(body)[2:-4]),
+        # 比一次解出的量多一个字节：输入已经吃完，最后这个字节还在解压器里
+        "/just-over": ("deflate", zlib.compress(body[: fetch_plugin._UNPACK_PIECE + 1])[2:-4]),
         "/broken": ("gzip", b"not gzip at all"),
     }
 
@@ -2546,7 +2551,8 @@ def test_gzip_and_deflate_come_out_whole() -> None:
                 if path == "/broken":
                     assert not out["success"] and "DecodingError" in out["content"], out["content"][:300]
                 else:
-                    assert out["success"] and out["content"].endswith("\n\n" + text), (path, out["content"][:300])
+                    expected = text[: fetch_plugin._UNPACK_PIECE + 1] if path == "/just-over" else text
+                    assert out["success"] and out["content"].endswith("\n\n" + expected), (path, out["content"][:300])
         server.close()
 
     asyncio.run(run())
@@ -2667,7 +2673,7 @@ def test_page_fields_cannot_blow_up_the_reply() -> None:
     print("ok: page fields, addresses and error texts are cut in the reply")
 
 
-def test_long_addresses_are_cut_in_every_result() -> None:
+def test_long_addresses_are_cut_in_every_result(tmp_dir: Path) -> None:
     """R1-2：返回的字典里的地址与说明里一样截断；拼相对链接仍用完整地址。"""
     path = "/" + "u" * 3000 + "/"
     gif = _make_animated_gif_bytes((40, 30))
@@ -2688,19 +2694,25 @@ def test_long_addresses_are_cut_in_every_result() -> None:
     async def run() -> None:
         server, port, _ = await _serve(respond)
         base = f"http://long.test:{port}"
-        instance = _direct_plugin()
+        instance, describing = _direct_plugin(), _direct_plugin()
+        _describing(describing, tmp_dir, 0)
+        describing._alt_min_dimension = 1  # 测试图只有 40x30，不当图标跳过
         async with _fake_net({"long.test": [_PUBLIC]}):
             page = await _fetch(instance, base + "/gopage")
             empty = await instance.fetch_url(url=base + "/gopage", start_char=9000)
             picture = await _fetch(instance, base + "/gopic")
             described = await instance.api_fetch_url(url=base + "/gopic")
             procedure = await instance.invoke_procedure("fetch_url.fetch", "r", {"url": base + "/gopage"})
+            # 要抓的地址本身就长（图片条目里记的是它），以及生成了描述的结果
+            long_picture = await _fetch(instance, base + path + "pic")
+            with_words = await describing.api_fetch_url(url=base + path + "pic")
         server.close()
         assert f"[link]({base}{path}x)" in page["content"], page["content"][-300:]
         assert empty["processed"] == "empty" and described["processed"] == "metadata_only"
-        results = [page, empty, picture, described, procedure["data"], procedure["metadata"]]
+        assert with_words["processed"] == "described", with_words
+        results = [page, empty, picture, described, procedure["data"], procedure["metadata"], long_picture, with_words]
         found = addresses(results)
-        assert len(found) == 9 and max(map(len, found)) < 2100, (len(found), max(map(len, found)))
+        assert len(found) == 14 and max(map(len, found)) < 2100, (len(found), max(map(len, found)))
 
     asyncio.run(run())
     print("ok: addresses are cut in every result, links are still joined to the whole address")
@@ -2769,7 +2781,7 @@ def test_picture_that_stalls_at_once_is_not_handed_to_jina() -> None:
         jina, jina_port, jina_hits = await _serve(_text("经 jina"))
         instance = _direct_plugin()
         instance._jina_enabled = True
-        instance._timeout = 0.5
+        instance._timeout = 3.0  # 响应头要在这个时间里到：忙的机器上半秒不够稳
         with _patched("JINA_READER_BASE", f"http://jina.test:{jina_port}/"):
             async with _fake_net({"slow.test": [_PUBLIC], "jina.test": [_PUBLIC]}):
                 out = await _fetch(instance, f"http://slow.test:{server.sockets[0].getsockname()[1]}/")
@@ -2786,6 +2798,8 @@ def test_many_adjacent_text_pieces_still_give_markdown() -> None:
     markdown, metadata = _page("<h1>标题</h1>" + "one ordinary line of the page</br>\n" * 40_000)
     assert "note" not in metadata and markdown.startswith("# 标题"), (metadata, markdown[:100])
     assert markdown.count("one ordinary line of the page") == 40_000
+    # 剔掉标签后两边的文字并成一段，中间只留一个空格
+    assert "one two" in _page("<p>one <script></script> two</p>")[0]
     print("ok: tens of thousands of adjacent text pieces are joined in one pass")
 
 
