@@ -80,6 +80,9 @@ _MD_IMAGE_RE = re.compile(
 
 # 附加到网页内嵌图 alt 的提示，引导模型再次调用 fetch_url 拉取原图
 _ALT_FETCH_HINT = "You can call fetch_url again to obtain this image."
+# 一次回复里最多给这么多张图加提示：每条约 60 字符，50 条约 3000 字符；不限的话，一页全是小图时 8192
+# 字符的正文会被撑到七万多
+_ALT_HINT_MAX_IMAGES = 50
 
 # 动图处理策略：keep_animated=保留动画按输出格式编码；skip=动图原样放行；first_frame=只保留首帧
 _VALID_ANIMATED_POLICIES = ("keep_animated", "skip", "first_frame")
@@ -198,6 +201,12 @@ def _clip(value: Any, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
+def _field(value: Any) -> str:
+    """网页给的标题、摘要等：连续的空白（含换行）并成一个空格，免得伪造出说明里的另一行；再截断。"""
+    # 只整理开头一段：几百万字的标题不必整个拆开
+    return _clip(" ".join(str(value)[: 4 * _MAX_FIELD_CHARS].split()), _MAX_FIELD_CHARS)
+
+
 def _join_url(base_url: str, link: str) -> str:
     """补全相对链接；拼不出来的（如 ``http://[your-server]/``）原样保留。"""
     try:
@@ -258,7 +267,7 @@ def _append_alt_fetch_hint(markdown: str) -> str:
         title = match.group("title") or ""
         return f"![{_compose_alt_with_fetch_hint(match.group('alt'))}]({match.group('src')}{title})"
 
-    return _MD_IMAGE_RE.sub(replace, markdown)
+    return _MD_IMAGE_RE.sub(replace, markdown, count=_ALT_HINT_MAX_IMAGES)
 
 
 def _page_notice(
@@ -271,7 +280,7 @@ def _page_notice(
     from_cache: bool = False,
 ) -> tuple[dict[str, str], list[str]]:
     """返回 (随结果返回的元信息, 返回正文中的说明行)。网页给的文字只在这里进入回复，长度也只在这里截断。"""
-    metadata = {key: _clip(value, _MAX_FIELD_CHARS) for key, value in metadata.items()}
+    metadata = {key: _field(value) for key, value in metadata.items()}
     requested_url, final_url = _clip(requested_url, _MAX_URL_CHARS), _clip(final_url, _MAX_URL_CHARS)
     lines: list[str] = []
     if metadata.get("title"):
@@ -284,7 +293,7 @@ def _page_notice(
         lines.append(f"请求 URL：{requested_url}")
     lines.append(f"最终 URL：{final_url}")
     if content_type:
-        lines.append(f"内容类型：{_clip(content_type, _MAX_FIELD_CHARS)}")
+        lines.append(f"内容类型：{_field(content_type)}")
     if provider:
         lines.append(f"解析方式：{provider}")
     if metadata.get("note"):
