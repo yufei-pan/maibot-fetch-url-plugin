@@ -2316,16 +2316,17 @@ class FetchUrlPlugin(MaiBotPlugin):
         if not await self._check_vlm_available():
             return markdown, 0
 
-        # 页面地址由对方决定，可能有几万字符，拼一次就占这么多：每种链接写法只拼一次，够排序的张数就停
+        # 页面地址由对方决定，可能有几万字符，拼一次就占这么多：每种链接写法只拼一次，最多拼排序用得上的
+        # 那么多种（data: 不下载，不算）。按写法数：同一个地址可以有几千种写法
         joined: dict[str, str] = {}  # 正文里写的链接 → 拼好的地址（不是 http 的记空串）
         wanted: dict[str, str] = {}  # 候选地址，相同的只留一份
         for match in matches:
             link = match.group("src")
-            if link in joined:
+            if link in joined or link.startswith("data:"):
                 continue
             src = _join_url(base_url, link)
             joined[link] = wanted.setdefault(src, src) if src.startswith(("http://", "https://")) else ""
-            if len(wanted) == _ALT_TEXT_HEAD_CANDIDATE_LIMIT:
+            if len(joined) == _ALT_TEXT_HEAD_CANDIDATE_LIMIT:
                 break
         if not wanted:
             return markdown, 0
@@ -2358,14 +2359,17 @@ class FetchUrlPlugin(MaiBotPlugin):
         if not descriptions:
             return markdown, 0
 
+        described = len(descriptions)
+
         def replace(match: re.Match[str]) -> str:
-            description = descriptions.get(joined.get(match.group("src"), ""))
+            # 只写在第一次出现处：同一张图链接两千次，描述照抄就是一百多万字
+            description = descriptions.pop(joined.get(match.group("src"), ""), None)
             if not description:
                 return match.group(0)
             title = match.group("title") or ""
             return f"![{_sanitize_alt_text(description)}]({match.group('src')}{title})"
 
-        return _MD_IMAGE_RE.sub(replace, markdown), len(descriptions)
+        return _MD_IMAGE_RE.sub(replace, markdown), described
 
     # ------------------------------------------------------------------ #
     # LLM 总结

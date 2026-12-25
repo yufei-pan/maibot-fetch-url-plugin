@@ -1644,7 +1644,10 @@ def _describing(instance, tmp_dir: Path, max_images: int) -> None:
 
 
 def test_picture_links_are_joined_once_each(tmp_dir: Path) -> None:
-    """R1-5：页面地址有 6 万字符、正文有 7000 行图片：每个链接只拼一次，最多拼到排序用得上的张数。"""
+    """R1-5：页面地址有 6 万字符、正文有 7000 行图片：每个链接只拼一次，最多拼到排序用得上的张数。
+
+    H1-2：同一个地址写成几千种样子也一样；data: 链接不下载，不占这个数。
+    """
 
     async def run() -> None:
         instance = _direct_plugin()
@@ -1661,14 +1664,26 @@ def test_picture_links_are_joined_once_each(tmp_dir: Path) -> None:
         assert watched.stall < 1.0 and watched.grown < 100, (watched.stall, watched.grown)  # 拼 7000 次要多占 400 MB
         print(f"ok: picture links are joined once each (stall {watched.stall:.2f}s, +{watched.grown:.0f} MB)")
 
+        spellings = [f"d{number}/../i.png" for number in range(3000)]
+        markdown = "".join(f"![p](data:image/gif;base64,R0lGOD{number})\n" for number in range(60))
+        markdown += "".join(f"![p]({link})\n" for link in spellings)
+        joins.clear()
+        with _patched("_join_url", lambda base_url, link: joins.append(link) or join(base_url, link)):
+            async with _fake_net({}):
+                assert await instance._apply_vlm_alt_text(markdown, base) == (markdown, 0)
+        assert joins == spellings[:50], (len(joins), joins[:2])
+
     asyncio.run(run())
 
 
 def test_one_bad_picture_link_does_not_fail_the_page(tmp_dir: Path) -> None:
-    """R1-4：开着图片描述时页面里有一张 PNG、一张 SVG、一个 https://[host]/a.png：页面照常，PNG 得到描述。"""
+    """R1-4：开着图片描述时页面里有一张 PNG、一张 SVG、一个 https://[host]/a.png：页面照常，PNG 得到描述。
+
+    H1-1：描述只写在这张图第一次出现处，再出现的（同样或另一种写法）保持原样。
+    """
     html = (
         '<p>正文</p><img src="/a.png" alt="one"><img src="/b.svg" alt="two">'
-        '<img src="https://[host]/a.png" alt="three"><img src="a.png" alt="again">'
+        '<img src="https://[host]/a.png" alt="three"><img src="a.png" alt="again"><img src="/a.png" alt="same">'
     )
 
     def respond(path, headers):
@@ -1687,7 +1702,8 @@ def test_one_bad_picture_link_does_not_fail_the_page(tmp_dir: Path) -> None:
         server.close()
         content = out["content"]
         assert out["success"] and "正文" in content, content[:300]
-        assert content.count("![红色方块 ") == 2 and "![two " in content and "![three " in content, content
+        assert content.count("![红色方块 ") == 1 and "![two " in content and "![three " in content, content
+        assert "![again " in content and "![same " in content, content
         assert "已用视觉模型为 1 张图片生成描述" in content, content
         assert {path for path, _ in hits} == {"/p", "/a.png", "/b.svg"}
 
