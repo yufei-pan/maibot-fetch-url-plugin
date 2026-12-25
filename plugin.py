@@ -116,6 +116,9 @@ _CACHE_FLUSH_DELAY_SECONDS = 5.0
 # 随体积增长，实测 4 MB：文章类页面约 10 s、多占 0.2 GB；刻意构造的页面最长约 45 s、1.1 GB
 _MAX_TEXT_DOWNLOAD_SIZE = 4 * 1024 * 1024
 
+# 一次直接抓取总时限的上限（秒）：默认工具超时 195 s 减去 jina 30 s 与 LLM 总结 120 s
+_DIRECT_DEADLINE_CAP_S = 45.0
+
 # 抓取缓存的总字节上限：默认单次下载上限 64 MB，装得下两个这样的最大条目
 _FETCH_CACHE_MAX_BYTES = 128 * 1024 * 1024
 
@@ -1564,7 +1567,7 @@ class FetchSectionConfig(PluginConfigBase):
     timeout: float | None = Field(
         default=None,
         json_schema_extra={"placeholder": "15.0"},
-        description="直接抓取 URL 的 HTTP 超时时间（秒）。",
+        description="直接抓取 URL 的单次读写超时（秒）；一次直接抓取的总时限为它的 2 倍，最多 45 秒。",
     )
     proxy: str = Field(
         default="",
@@ -2487,6 +2490,13 @@ class FetchUrlPlugin(MaiBotPlugin):
             **network,
         )
 
+    def _direct_deadline(self) -> float:
+        """一次直接抓取（含解析、重定向与整个正文）的总时限；单次读写超时仍是 fetch.timeout。
+
+        取单次超时的 2 倍（默认 30 s），不超过 ``_DIRECT_DEADLINE_CAP_S``。
+        """
+        return min(2 * self._timeout, _DIRECT_DEADLINE_CAP_S)
+
     def _text_limit(self) -> int:
         return min(self._max_download_size, _MAX_TEXT_DOWNLOAD_SIZE)
 
@@ -2552,7 +2562,7 @@ class FetchUrlPlugin(MaiBotPlugin):
         if cookie_header:
             headers["Cookie"] = cookie_header
 
-        async with client.stream("GET", url, headers=headers) as response:
+        async with asyncio.timeout(self._direct_deadline()), client.stream("GET", url, headers=headers) as response:
             response.raise_for_status()
             final_url = str(response.url)
             content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
@@ -2622,19 +2632,19 @@ class FetchUrlPlugin(MaiBotPlugin):
         return self._text_content_to_markdown(text, content_type=content_type, base_url=probe["final_url"])
 
     async def _fetch_direct_markdown(
-        self, client: httpx.AsyncClient, url: str
+        self, client: httpx.AsyncClient, url: str, deadline: float
     ) -> tuple[str, str, dict[str, str]]:
         """直接抓取页面并转为 Markdown。
 
         Returns:
             tuple: ``(markdown, final_url, metadata)``。
         """
-        probe = await self._probe_url_force_text(client, url, limit=self._text_limit())
+        probe = await self._probe_url_force_text(client, url, limit=self._text_limit(), deadline=deadline)
         markdown, metadata = await asyncio.to_thread(self._convert_page, probe)
         return markdown, probe["final_url"], metadata
 
     async def _probe_url_force_text(
-        self, client: httpx.AsyncClient, url: str, *, limit: int
+        self, client: httpx.AsyncClient, url: str, *, limit: int, deadline: float
     ) -> dict[str, Any]:
         """强制下载完整正文（jina 回退路径使用）。"""
         headers: dict[str, str] = {}
@@ -2642,7 +2652,7 @@ class FetchUrlPlugin(MaiBotPlugin):
         if cookie_header:
             headers["Cookie"] = cookie_header
 
-        async with client.stream("GET", url, headers=headers) as response:
+        async with asyncio.timeout(deadline), client.stream("GET", url, headers=headers) as response:
             response.raise_for_status()
             content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
             return {
@@ -2675,14 +2685,16 @@ class FetchUrlPlugin(MaiBotPlugin):
         except (TimeoutError, RecursionError):  # 太慢或嵌套太深：退回纯文本，正文照常给出
             return soup.get_text("\n", strip=True)
 
-    async def _download_image_bytes(self, client: httpx.AsyncClient, url: str) -> bytes | None:
-        """下载单张图片字节（带大小上限），失败返回 None。"""
+    async def _download_image_bytes(
+        self, client: httpx.AsyncClient, url: str, deadline: float
+    ) -> bytes | None:
+        """下载单张图片字节（带大小上限与时限），失败返回 None。"""
         headers: dict[str, str] = {}
         cookie_header = self._cookie_header_for(url)
         if cookie_header:
             headers["Cookie"] = cookie_header
         try:
-            async with client.stream("GET", url, headers=headers) as response:
+            async with asyncio.timeout(deadline), client.stream("GET", url, headers=headers) as response:
                 response.raise_for_status()
                 return await _read_limited(response.aiter_bytes(), self._max_download_size, "图片")
         except Exception:
@@ -2739,11 +2751,13 @@ class FetchUrlPlugin(MaiBotPlugin):
         """通过并发 HEAD 请求按 Content-Length 从大到小排序候选图片。"""
         candidates = srcs[:_ALT_TEXT_HEAD_CANDIDATE_LIMIT]
         semaphore = asyncio.Semaphore(_ALT_TEXT_HEAD_CONCURRENCY)
+        deadline = asyncio.get_running_loop().time() + self._direct_deadline()  # 整轮排序共用
 
         async def head_size(src: str) -> tuple[str, int | None]:
             async with semaphore:
                 try:
-                    response = await client.head(src)
+                    async with asyncio.timeout_at(deadline):
+                        response = await client.head(src)
                     length = response.headers.get("content-length")
                     return src, int(length) if length and length.isdigit() else None
                 except Exception:
@@ -2784,10 +2798,13 @@ class FetchUrlPlugin(MaiBotPlugin):
         descriptions: dict[str, str] = {}
         async with self._build_client() as client:
             ranked_srcs = await self._rank_image_candidates(client, ordered_srcs)
+            time_left = self._direct_deadline()  # 各张图片的下载共用（VLM 调用的时间不计）
             for src in ranked_srcs:
-                if len(descriptions) >= self._alt_max_images:
+                if len(descriptions) >= self._alt_max_images or time_left <= 0:
                     break
-                data = await self._download_image_bytes(client, src)
+                started = time.monotonic()
+                data = await self._download_image_bytes(client, src, time_left)
+                time_left -= time.monotonic() - started
                 if data is None:
                     continue
                 cache_key = sha256(data).hexdigest()
@@ -2900,7 +2917,7 @@ class FetchUrlPlugin(MaiBotPlugin):
                 "success": False,
                 "content": f"抓取失败：目标服务器返回 HTTP {exc.response.status_code}（{url}）",
             }
-        except httpx.TimeoutException:
+        except (httpx.TimeoutException, TimeoutError):  # 后者是整个抓取超过总时限
             return {"success": False, "content": f"抓取失败：请求超时（{url}）"}
         except Exception as exc:
             self.ctx.logger.error("fetch_url 执行异常：url=%s, error=%s", url, _format_exception(exc))
@@ -3114,7 +3131,9 @@ class FetchUrlPlugin(MaiBotPlugin):
                 )
 
         async with self._build_client() as client:
+            started = time.monotonic()
             probe = await self._probe_url(client, url)
+            probe["elapsed"] = time.monotonic() - started
 
             if probe["kind"] == "image":
                 metadata = {"content_type": probe.get("content_type", "image/*")}
@@ -3180,8 +3199,13 @@ class FetchUrlPlugin(MaiBotPlugin):
                     "jina 抓取失败，回退本地抓取：url=%s, error=%s", url, _format_exception(exc)
                 )
 
+        # 直接抓取的总时限扣掉探测已经用掉的部分
+        time_left = self._direct_deadline() - probe.get("elapsed", 0.0)
+
         if is_pdf:
-            pdf_probe = await self._probe_url_force_text(client, url, limit=self._max_download_size)
+            pdf_probe = await self._probe_url_force_text(
+                client, url, limit=self._max_download_size, deadline=time_left
+            )
             pdf_bytes = pdf_probe["data"]
             final_url = pdf_probe["final_url"]
             markdown, pdf_metadata = await asyncio.to_thread(_pdf_to_markdown_blocking, pdf_bytes)
@@ -3193,7 +3217,7 @@ class FetchUrlPlugin(MaiBotPlugin):
             metadata.update(content_metadata)
             return markdown, "markdownify", probe["final_url"], metadata
 
-        markdown, final_url, content_metadata = await self._fetch_direct_markdown(client, url)
+        markdown, final_url, content_metadata = await self._fetch_direct_markdown(client, url, time_left)
         metadata.update(content_metadata)
         return markdown, "markdownify", final_url, metadata
 

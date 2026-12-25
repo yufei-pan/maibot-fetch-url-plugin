@@ -1273,6 +1273,126 @@ def test_cached_private_page_not_served_after_guard_turned_on() -> None:
     print("ok: cache entries fetched with private networks allowed are not reused after")
 
 
+def test_slow_drip_hits_total_deadline() -> None:
+    """每次读都不超时，但整个抓取有总时限（fetch.timeout 的 2 倍）。"""
+
+    async def run() -> None:
+        async def on_client(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 1000000\r\n\r\n")
+            with contextlib.suppress(ConnectionError):
+                while not writer.is_closing():
+                    writer.write(b"x")
+                    await writer.drain()
+                    await asyncio.sleep(0.2)
+
+        server = await asyncio.start_server(on_client, _PUBLIC, 0)
+        port = server.sockets[0].getsockname()[1]
+        instance = _direct_plugin()
+        instance._timeout = 0.5
+        async with _fake_net({"drip.test": [_PUBLIC]}):
+            started = time.monotonic()
+            result = await asyncio.wait_for(_fetch(instance, f"http://drip.test:{port}/"), 6)
+            elapsed = time.monotonic() - started
+        server.close()
+        assert not result["success"] and "超时" in result["content"], result["content"]
+        assert elapsed < 3, elapsed
+        print(f"ok: slow drip server is cut off after {elapsed:.1f}s (deadline 1.0s)")
+
+    asyncio.run(run())
+
+
+async def _drip(writer) -> None:
+    """发完响应头后每 0.2 s 只给一个字节。"""
+    writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 1000000\r\n\r\n")
+    with contextlib.suppress(ConnectionError):
+        while not writer.is_closing():
+            writer.write(b"x")
+            await writer.drain()
+            await asyncio.sleep(0.2)
+
+
+def test_fallback_fetch_shares_the_deadline() -> None:
+    """jina 失败后的本地抓取与探测共用同一个总时限。"""
+
+    async def run() -> None:
+        seen: list[str] = []
+
+        async def on_client(reader, writer):
+            head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1")
+            seen.append(head.split(" ")[1])
+            if len(seen) == 1:  # 探测：立即给出类型，交给 jina
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 20\r\n\r\n" + b"y" * 20
+                )
+                await writer.drain()
+                writer.close()
+            else:
+                await _drip(writer)
+
+        server = await asyncio.start_server(on_client, _PUBLIC, 0)
+        port = server.sockets[0].getsockname()[1]
+        jina, jina_port, _ = await _serve(_text("down", status=500))
+        instance = _direct_plugin()
+        instance._jina_enabled = True
+        instance._timeout = 0.5
+        with _patched("JINA_READER_BASE", f"http://jina.test:{jina_port}/"):
+            async with _fake_net({"drip.test": [_PUBLIC], "jina.test": [_PUBLIC]}):
+                result = await asyncio.wait_for(_fetch(instance, f"http://drip.test:{port}/"), 6)
+        server.close()
+        jina.close()
+        assert len(seen) == 2 and not result["success"] and "超时" in result["content"], (seen, result["content"])
+
+    asyncio.run(run())
+    print("ok: the local fallback fetch is under the same total deadline")
+
+
+def test_page_images_go_through_guard_and_deadline(tmp_dir: Path) -> None:
+    """网页里给出的图片地址（HEAD 排序与下载）同样受内网拦截和总时限约束。"""
+
+    async def run() -> None:
+        inner, port, inner_hits = await _serve(_text("INTERNAL-SECRET"), host=_INTERNAL)
+
+        async def on_client(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            await _drip(writer)
+
+        drip = await asyncio.start_server(on_client, _PUBLIC, port)
+        instance = _direct_plugin()
+        instance._timeout = 0.5
+        instance._alt_max_images = 3
+        instance._alt_cache = fetch_plugin.AltTextCache(tmp_dir / "alt.json", 8)
+
+        async def vlm_ok() -> bool:
+            return True
+
+        instance._check_vlm_available = vlm_ok  # type: ignore[method-assign]
+        answers = iter([[_PUBLIC]])
+        names = {
+            "ss.evil.test": [_PUBLIC],
+            "xn--zca.evil.test": [_INTERNAL],
+            "rebind.test": lambda: next(answers, [_INTERNAL]),
+            "drip.test": [_PUBLIC],
+        }
+        markdown = (
+            f"![a](http://{_INTERNAL}:{port}/a.png) ![b](http://ß.evil.test:{port}/b.png) "
+            f"![c](http://rebind.test:{port}/c.png) ![d](http://drip.test:{port}/d.png) "
+            f"![e](http://drip.test:{port}/e.png) ![f](http://drip.test:{port}/f.png)"
+        )
+        async with _fake_net(names):
+            (body, described), _, elapsed = await _loop_gap(
+                asyncio.wait_for(instance._apply_vlm_alt_text(markdown, "http://drip.test/"), 10)
+            )
+        inner.close()
+        drip.close()
+        assert not inner_hits, inner_hits
+        assert described == 0 and body == markdown
+        assert elapsed < 6, elapsed
+        print(f"ok: page images are guarded and cut off after {elapsed:.1f}s")
+
+    asyncio.run(run())
+
+
 async def _loop_gap(coro) -> tuple[object, float, float]:
     """运行 coro，同时另一个协程每 10 ms 打点；返回 (结果, 最大打点间隔, 总耗时)。"""
     worst = [0.0]
@@ -1582,6 +1702,10 @@ def main() -> None:
     test_public_fetch_through_guard()
     test_ipv4_tried_before_ipv6()
     test_cached_private_page_not_served_after_guard_turned_on()
+    test_slow_drip_hits_total_deadline()
+    test_fallback_fetch_shares_the_deadline()
+    with tempfile.TemporaryDirectory() as tmp:
+        test_page_images_go_through_guard_and_deadline(Path(tmp))
     test_hostile_markdown_line_is_not_quadratic()
     test_window_cut_before_search()
     test_big_html_page_does_not_block_loop()
