@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gzip
 import ipaddress
 import json
 import os
@@ -1272,6 +1273,174 @@ def test_cached_private_page_not_served_after_guard_turned_on() -> None:
     print("ok: cache entries fetched with private networks allowed are not reused after")
 
 
+async def _loop_gap(coro) -> tuple[object, float, float]:
+    """运行 coro，同时另一个协程每 10 ms 打点；返回 (结果, 最大打点间隔, 总耗时)。"""
+    worst = [0.0]
+
+    async def beat() -> None:
+        last = time.monotonic()
+        while True:
+            await asyncio.sleep(0.01)
+            now = time.monotonic()
+            worst[0] = max(worst[0], now - last)
+            last = now
+
+    task = asyncio.create_task(beat())
+    await asyncio.sleep(0.05)
+    started = time.monotonic()
+    result = await coro
+    elapsed = time.monotonic() - started
+    await asyncio.sleep(0.05)
+    task.cancel()
+    return result, worst[0], elapsed
+
+
+def test_hostile_markdown_line_is_not_quadratic() -> None:
+    async def run() -> None:
+        instance = _direct_plugin()
+        instance._llm_summarize = True
+
+        async def fake_summarize(text: str, url: str, focus: str) -> str:
+            return "摘要"
+
+        instance._summarize = fake_summarize  # type: ignore[method-assign]
+        for unit in ("![", "![](", '![](a "', "!", "![!", "![](x!"):
+            document = unit * (40000 // len(unit))
+            _, gap, elapsed = await _loop_gap(
+                instance._build_text_result(
+                    markdown=document, provider="jina", url="https://e.com", final_url="https://e.com",
+                    start_char=0, end_char=-1, on_exceed="summarize", summary_focus="",
+                )
+            )
+            assert elapsed < 1.0, f"{unit!r}: {elapsed:.2f}s"
+
+    asyncio.run(run())
+    # 正常写法照旧匹配
+    matches = [
+        (m.group("alt"), m.group("src"))
+        for m in fetch_plugin._MD_IMAGE_RE.finditer(
+            '![a [b](u.png) ![x!](y!z.png "t") ![](  p.jpg  ) ![!](!)'
+        )
+    ]
+    assert matches == [("a [b", "u.png"), ("x!", "y!z.png"), ("", "p.jpg"), ("!", "!")], matches
+    print("ok: hostile markdown lines are searched in linear time")
+
+
+def test_window_cut_before_search() -> None:
+    async def run() -> None:
+        instance = _direct_plugin()
+        instance._llm_summarize = True
+        seen: list[str] = []
+
+        async def fake_summarize(text: str, url: str, focus: str) -> str:
+            seen.append(text)
+            return "摘要"
+
+        instance._summarize = fake_summarize  # type: ignore[method-assign]
+        document = "![a](b.png) " + "x" * 70000 + " ![c](d.png)"
+        await instance._build_text_result(
+            markdown=document, provider="jina", url="https://e.com", final_url="https://e.com",
+            start_char=0, end_char=-1, on_exceed="summarize", summary_focus="",
+        )
+        assert seen[0].count(fetch_plugin._ALT_FETCH_HINT) == 1, "超出总结上限的部分不应再被搜索"
+        assert seen[0].endswith("![c](d.png)")  # 长度仍按整个窗口报告给总结提示词
+
+    asyncio.run(run())
+    print("ok: only the part that can reach the summarizer is searched")
+
+
+def _article_html(size: int) -> str:
+    block = (
+        "<div><h2>Section</h2><p>" + "Lorem ipsum dolor sit amet. " * 8
+        + "<a href='/a'>link</a></p><ul><li>one</li></ul></div>\n"
+    )
+    return "<html><head><title>大页面</title></head><body>" + block * (size // len(block))
+
+
+def test_big_html_page_does_not_block_loop() -> None:
+    async def run() -> None:
+        page = _article_html(1536 * 1024)
+        server, port, _ = await _serve(_text(page, "text/html; charset=utf-8"))
+        async with _fake_net({"big.test": [_PUBLIC]}):
+            result, gap, elapsed = await _loop_gap(_fetch(_direct_plugin(), f"http://big.test:{port}/"))
+        server.close()
+        assert result["success"] and "大页面" in result["content"], result["content"][:200]
+        assert gap < 1.0, f"事件循环被阻塞 {gap:.2f}s（总耗时 {elapsed:.2f}s）"
+        print(f"ok: 1.5 MB page converted off the loop ({elapsed:.1f}s, longest loop stall {gap:.2f}s)")
+
+    asyncio.run(run())
+
+
+def test_text_download_has_its_own_limit() -> None:
+    async def run() -> None:
+        from pypdf import PdfWriter
+
+        buffer = BytesIO()
+        writer = PdfWriter()
+        writer.add_blank_page(width=72, height=72)
+        writer.write(buffer)
+
+        def respond(path, headers):
+            if path == "/doc.pdf":
+                return 200, {"Content-Type": "application/pdf"}, buffer.getvalue()
+            if path == "/bomb":  # 整个解压结果在第一个数据块里到达
+                body = gzip.compress(b"a" * 50000)
+                return 200, {"Content-Type": "text/plain", "Content-Encoding": "gzip"}, body
+            return 200, {"Content-Type": "text/plain"}, b"a" * 50000
+
+        server, port, _ = await _serve(respond)
+        jina, jina_port, _ = await _serve(_text("j" * 50000))
+        names = {"big.test": [_PUBLIC], "jina.test": [_PUBLIC]}
+        with _patched("_MAX_TEXT_DOWNLOAD_SIZE", 200):
+            async with _fake_net(names):
+                for path in ("/plain", "/bomb"):
+                    out = await _fetch(_direct_plugin(), f"http://big.test:{port}{path}")
+                    assert not out["success"] and "超过下载大小上限" in out["content"], out["content"][:200]
+                # PDF 不受文本上限约束（仍用 fetch.max_download_size）
+                out = await _fetch(_direct_plugin(), f"http://big.test:{port}/doc.pdf")
+                assert "未能从 PDF 提取到文本" in out["content"], out["content"]
+                # jina 返回的正文同样受限，超过则回退本地抓取
+                instance = _direct_plugin()
+                instance._jina_enabled = True
+                with _patched("JINA_READER_BASE", f"http://jina.test:{jina_port}/"):
+                    out = await _fetch(instance, f"http://big.test:{port}/plain")
+                assert not out["success"] and "页面超过下载大小上限" in out["content"], out["content"][:200]
+        server.close()
+        jina.close()
+
+    asyncio.run(run())
+    print("ok: text downloads have their own size limit")
+
+
+def test_pathological_html_converts_in_bounded_time() -> None:
+    convert = fetch_plugin.FetchUrlPlugin._html_to_markdown_blocking
+    normal = convert(
+        "<ol start='3'><li>a</li><li>b</li></ol>"
+        "<table><thead><tr><th>h</th></tr></thead><tbody><tr><td colspan='2'>v</td></tr></tbody></table>",
+        "http://x/",
+    )
+    assert "3. a" in normal and "4. b" in normal and "| h |\n| --- |" in normal and "| v |" in normal, normal
+
+    pages = {
+        "ordered list": ("<ol>" + "<li>x</li>" * 10000 + "</ol>", 10000),
+        "rows in thead": ("<table><thead>" + "<tr><td>x</td></tr>" * 4000 + "</thead></table>", 4000),
+        "many tbodies": ("<table>" + "<tbody><tr><td>x</td></tr></tbody>" * 4000 + "</table>", 4000),
+        "nested quotes": ("<blockquote>" * 150 + "<p>x</p>" * 20000, 20000),
+        "too deep to recurse": ("<div>" * 3000 + "x", 1),
+    }
+    with _patched("_MARKDOWNIFY_DEADLINE_S", 1.0):
+        for name, (page, count) in pages.items():
+            started = time.monotonic()
+            out = convert(page, "http://x/")
+            elapsed = time.monotonic() - started
+            assert out.count("x") == count, (name, out.count("x"))
+            assert elapsed < 5, f"{name}: {elapsed:.1f}s"
+
+    out = convert("<table><tr>" + "<td colspan=1000>x</td>" * 10000 + "</tr></table>", "http://x/")
+    assert out.count("x") == 10000 and len(out) < 1_000_000, len(out)
+    print("ok: pathological HTML converts in bounded time and keeps its text")
+
+
 def main() -> None:
     import tempfile
 
@@ -1326,6 +1495,11 @@ def main() -> None:
     test_public_fetch_through_guard()
     test_ipv4_tried_before_ipv6()
     test_cached_private_page_not_served_after_guard_turned_on()
+    test_hostile_markdown_line_is_not_quadratic()
+    test_window_cut_before_search()
+    test_big_html_page_does_not_block_loop()
+    test_text_download_has_its_own_limit()
+    test_pathological_html_converts_in_bounded_time()
     print("\n全部冒烟测试通过")
 
 

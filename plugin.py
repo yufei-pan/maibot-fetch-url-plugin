@@ -22,7 +22,7 @@ import socket
 import time
 from base64 import b64encode
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
@@ -43,7 +43,7 @@ from maibot_sdk.config import (
     validate_plugin_config,
 )
 from maibot_sdk.types import ToolParameterInfo, ToolParamType
-from markdownify import markdownify as html_to_markdown
+from markdownify import MarkdownConverter
 from PIL import Image, ImageOps, ImageSequence
 from pydantic import BaseModel, ConfigDict, ValidationError
 from pydantic import Field as PydanticField
@@ -72,7 +72,11 @@ _PDF_MAGIC = b"%PDF"
 _SNIFF_MIN_BYTES = 16
 
 # Markdown 图片语法：![alt](src "title")
-_MD_IMAGE_RE = re.compile(r"!\[(?P<alt>[^\]\n]*)\]\(\s*(?P<src>[^)\s]+)(?P<title>\s+\"[^\"]*\")?\s*\)")
+# alt 与 src 遇到下一个 “![” 即停，各个起点的扫描互不重叠：恶意的长行上也是线性的
+_MD_IMAGE_RE = re.compile(
+    r"!\[(?P<alt>[^\]\n!]*(?:!(?!\[)[^\]\n!]*)*)\]"
+    r"\(\s*(?=[^)\s])(?P<src>[^)\s!]*(?:!(?!\[)[^)\s!]*)*)(?P<title>\s+\"[^\"]*\")?\s*\)"
+)
 
 # 附加到网页内嵌图 alt 的提示，引导模型再次调用 fetch_url 拉取原图
 _ALT_FETCH_HINT = "You can call fetch_url again to obtain this image."
@@ -106,6 +110,18 @@ _MAX_SUMMARIZE_INPUT_CHARS = 60000
 
 # 描述缓存延迟写盘秒数
 _CACHE_FLUSH_DELAY_SECONDS = 5.0
+
+# 网页 / 文本 / jina 正文的下载上限（图片与 PDF 仍用 fetch.max_download_size）。解析 HTML 的耗时与内存
+# 随体积增长，实测 4 MB：文章类页面约 10 s、多占 0.2 GB；刻意构造的页面最长约 45 s、1.1 GB
+_MAX_TEXT_DOWNLOAD_SIZE = 4 * 1024 * 1024
+
+# markdownify 有几处平方级代码（<ol> 编号、<thead> / <tbody> 里的行）和随嵌套层数放大的缩进，
+# 几百 KB 的页面就能转几分钟；超过时限（秒）改为纯文本。15 s 是默认工具超时 195 s 减去 jina 30 s、
+# 直接抓取 30 s、总结 120 s 剩下的部分；实测下载上限 4 MB 的文章类页面约需 10 s
+_MARKDOWNIFY_DEADLINE_S = 15.0
+# colspan=N 会生成 N 个单元格（单个截到 1000），这是内存问题，时限拦不住：合计超过下值就去掉
+# colspan。实测合计 1000 万多占 0.56 GB，1 万不到 1 MB
+_MARKDOWNIFY_MAX_COLSPAN = 10_000
 
 # NAT64 公知前缀（RFC 6052），低 32 位是 IPv4 地址
 _NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
@@ -483,6 +499,34 @@ class _GuardedTransport(httpx.AsyncBaseTransport):
     async def aclose(self) -> None:
         for transport in self._transports.values():
             await transport.aclose()
+
+
+async def _read_limited(chunks: AsyncIterator[bytes], limit: int, label: str, head: bytes = b"") -> bytes:
+    """读完响应正文，累计超过 limit 即中止；head 是已经读出的开头部分。"""
+    buffer = bytearray(head)
+    if len(buffer) <= limit:
+        async for chunk in chunks:
+            buffer.extend(chunk)
+            if len(buffer) > limit:
+                break
+    if len(buffer) > limit:
+        raise FetchUrlError(f"{label}超过下载大小上限（{limit} 字节），已中止下载")
+    return bytes(buffer)
+
+
+class _DeadlineConverter(MarkdownConverter):
+    """每处理一个元素检查一次时限的 markdownify 转换器。"""
+
+    def __init__(self, deadline: float, **options: Any) -> None:
+        super().__init__(**options)
+        self._deadline = deadline
+
+    def process_tag(self, *args: Any, **kwargs: Any) -> Any:
+        result = super().process_tag(*args, **kwargs)
+        # 在返回时检查：子元素处理完后逐层向上的缩进（嵌套引用 / 列表）同样受限
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("markdownify 转换超过时限")
+        return result
 
 
 # --------------------------------------------------------------------------- #
@@ -1483,7 +1527,7 @@ class FetchSectionConfig(PluginConfigBase):
     max_download_size: int | None = Field(
         default=None,
         json_schema_extra={"placeholder": str(DEFAULT_FETCH_MAX_DOWNLOAD_SIZE)},
-        description="单次下载的最大字节数（默认 64 MB），超过即中止并报错。",
+        description="单次下载的最大字节数（默认 64 MB），超过即中止并报错。网页 / 文本正文另有 4 MB 上限。",
     )
     allow_private_networks: bool | None = Field(
         default=None,
@@ -2392,6 +2436,9 @@ class FetchUrlPlugin(MaiBotPlugin):
             **network,
         )
 
+    def _text_limit(self) -> int:
+        return min(self._max_download_size, _MAX_TEXT_DOWNLOAD_SIZE)
+
     def _cookie_header_for(self, url: str) -> str:
         """根据全局与按域名 Cookie 配置，拼出适用于该 URL 的 Cookie 字符串。"""
         host = (urlparse(url).hostname or "").lower()
@@ -2474,16 +2521,9 @@ class FetchUrlPlugin(MaiBotPlugin):
             is_pdf = content_type == "application/pdf" or first_chunk.startswith(_PDF_MAGIC)
 
             if is_image:
-                buffer = bytearray(first_chunk)
-                async for chunk in iterator:
-                    buffer.extend(chunk)
-                    if len(buffer) > self._max_download_size:
-                        raise FetchUrlError(
-                            f"图片超过下载大小上限（{self._max_download_size} 字节），已中止下载"
-                        )
                 return {
                     "kind": "image",
-                    "data": bytes(buffer),
+                    "data": await _read_limited(iterator, self._max_download_size, "图片", first_chunk),
                     "content_type": content_type or sniffed_mime,
                     "final_url": final_url,
                 }
@@ -2494,16 +2534,9 @@ class FetchUrlPlugin(MaiBotPlugin):
             if self._jina_enabled:
                 return {"kind": "defer", "content_type": content_type, "final_url": final_url}
 
-            buffer = bytearray(first_chunk)
-            async for chunk in iterator:
-                buffer.extend(chunk)
-                if len(buffer) > self._max_download_size:
-                    raise FetchUrlError(
-                        f"页面超过下载大小上限（{self._max_download_size} 字节），已中止下载"
-                    )
             return {
                 "kind": "text",
-                "data": bytes(buffer),
+                "data": await _read_limited(iterator, self._text_limit(), "页面", first_chunk),
                 "content_type": content_type,
                 "final_url": final_url,
                 "encoding": response.charset_encoding or "utf-8",
@@ -2526,11 +2559,16 @@ class FetchUrlPlugin(MaiBotPlugin):
             headers["X-Set-Cookie"] = cookie_header
 
         async with self._build_client(timeout=self._jina_timeout) as client:
-            response = await client.get(f"{JINA_READER_BASE}{url}", headers=headers)
-            response.raise_for_status()
-            if len(response.content) > self._max_download_size:
-                raise FetchUrlError("jina 返回内容超过下载大小上限")
-            return response.text
+            async with client.stream("GET", f"{JINA_READER_BASE}{url}", headers=headers) as response:
+                response.raise_for_status()
+                data = await _read_limited(response.aiter_bytes(), self._text_limit(), "jina 返回内容")
+                return data.decode(response.charset_encoding or "utf-8", errors="replace")
+
+    def _convert_page(self, probe: dict[str, Any]) -> tuple[str, dict[str, str]]:
+        """解码并转换下载到的正文（阻塞实现，放到线程里跑）。"""
+        content_type: str = probe["content_type"]
+        text = probe["data"].decode(probe["encoding"], errors="replace")
+        return self._text_content_to_markdown(text, content_type=content_type, base_url=probe["final_url"])
 
     async def _fetch_direct_markdown(
         self, client: httpx.AsyncClient, url: str
@@ -2540,17 +2578,14 @@ class FetchUrlPlugin(MaiBotPlugin):
         Returns:
             tuple: ``(markdown, final_url, metadata)``。
         """
-        probe = await self._probe_url_force_text(client, url)
-        content_type: str = probe["content_type"]
-        final_url: str = probe["final_url"]
-        text = probe["data"].decode(probe["encoding"], errors="replace")
-        markdown, metadata = self._text_content_to_markdown(
-            text, content_type=content_type, base_url=final_url
-        )
-        return markdown, final_url, metadata
+        probe = await self._probe_url_force_text(client, url, limit=self._text_limit())
+        markdown, metadata = await asyncio.to_thread(self._convert_page, probe)
+        return markdown, probe["final_url"], metadata
 
-    async def _probe_url_force_text(self, client: httpx.AsyncClient, url: str) -> dict[str, Any]:
-        """强制按文本下载完整正文（jina 回退路径使用）。"""
+    async def _probe_url_force_text(
+        self, client: httpx.AsyncClient, url: str, *, limit: int
+    ) -> dict[str, Any]:
+        """强制下载完整正文（jina 回退路径使用）。"""
         headers: dict[str, str] = {}
         cookie_header = self._cookie_header_for(url)
         if cookie_header:
@@ -2559,15 +2594,8 @@ class FetchUrlPlugin(MaiBotPlugin):
         async with client.stream("GET", url, headers=headers) as response:
             response.raise_for_status()
             content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
-            buffer = bytearray()
-            async for chunk in response.aiter_bytes():
-                buffer.extend(chunk)
-                if len(buffer) > self._max_download_size:
-                    raise FetchUrlError(
-                        f"页面超过下载大小上限（{self._max_download_size} 字节），已中止下载"
-                    )
             return {
-                "data": bytes(buffer),
+                "data": await _read_limited(response.aiter_bytes(), limit, "页面"),
                 "content_type": content_type,
                 "final_url": str(response.url),
                 "encoding": response.charset_encoding or "utf-8",
@@ -2579,13 +2607,22 @@ class FetchUrlPlugin(MaiBotPlugin):
         soup = BeautifulSoup(html, "html.parser")
         for tag in soup(["script", "style", "noscript", "template"]):
             tag.decompose()
+        spanned = soup.find_all(["td", "th"], colspan=True)
+        spans = (str(tag["colspan"]) for tag in spanned)
+        if sum(min(1000, int(value)) for value in spans if value.isdecimal()) > _MARKDOWNIFY_MAX_COLSPAN:
+            for tag in spanned:
+                del tag["colspan"]
         for anchor in soup.find_all("a", href=True):
             anchor["href"] = urljoin(base_url, anchor["href"])
         for img in soup.find_all("img"):
             src = img.get("src")
             if src:
                 img["src"] = urljoin(base_url, src)
-        return html_to_markdown(str(soup), heading_style="ATX").strip()
+        converter = _DeadlineConverter(time.monotonic() + _MARKDOWNIFY_DEADLINE_S, heading_style="ATX")
+        try:
+            return converter.convert(str(soup)).strip()
+        except (TimeoutError, RecursionError):  # 太慢或嵌套太深：退回纯文本，正文照常给出
+            return soup.get_text("\n", strip=True)
 
     async def _download_image_bytes(self, client: httpx.AsyncClient, url: str) -> bytes | None:
         """下载单张图片字节（带大小上限），失败返回 None。"""
@@ -2596,12 +2633,7 @@ class FetchUrlPlugin(MaiBotPlugin):
         try:
             async with client.stream("GET", url, headers=headers) as response:
                 response.raise_for_status()
-                buffer = bytearray()
-                async for chunk in response.aiter_bytes():
-                    buffer.extend(chunk)
-                    if len(buffer) > self._max_download_size:
-                        return None
-                return bytes(buffer)
+                return await _read_limited(response.aiter_bytes(), self._max_download_size, "图片")
         except Exception:
             return None
 
@@ -3098,7 +3130,7 @@ class FetchUrlPlugin(MaiBotPlugin):
                 )
 
         if is_pdf:
-            pdf_probe = await self._probe_url_force_text(client, url)
+            pdf_probe = await self._probe_url_force_text(client, url, limit=self._max_download_size)
             pdf_bytes = pdf_probe["data"]
             final_url = pdf_probe["final_url"]
             markdown, pdf_metadata = await asyncio.to_thread(_pdf_to_markdown_blocking, pdf_bytes)
@@ -3106,11 +3138,7 @@ class FetchUrlPlugin(MaiBotPlugin):
             return markdown, "pypdf", final_url, metadata
 
         if probe["kind"] == "text":
-            text = probe["data"].decode(probe["encoding"], errors="replace")
-            content_type = probe["content_type"]
-            markdown, content_metadata = self._text_content_to_markdown(
-                text, content_type=content_type, base_url=probe["final_url"]
-            )
+            markdown, content_metadata = await asyncio.to_thread(self._convert_page, probe)
             metadata.update(content_metadata)
             return markdown, "markdownify", probe["final_url"], metadata
 
@@ -3218,8 +3246,7 @@ class FetchUrlPlugin(MaiBotPlugin):
         width = height = None
         fmt_hint = ""
         try:
-            with Image.open(BytesIO(data)) as image:
-                image.load()
+            with Image.open(BytesIO(data)) as image:  # 尺寸与格式来自文件头，不解码
                 width, height = image.size
                 fmt_hint = _normalize_image_format(image.format or "")
         except Exception:
@@ -3358,8 +3385,10 @@ class FetchUrlPlugin(MaiBotPlugin):
             use_summarize = self._llm_summarize and on_exceed != "truncate"
             summary = ""
             if use_summarize:
-                enhanced_window, described_count = await self._apply_vlm_alt_text(window, final_url)
-                enhanced_window = _append_alt_fetch_hint(enhanced_window)
+                # 只搜索进得了总结提示词的部分；其余原样接在后面，让提示词里的总长照旧
+                head = window[:_MAX_SUMMARIZE_INPUT_CHARS]
+                enhanced_head, described_count = await self._apply_vlm_alt_text(head, final_url)
+                enhanced_window = _append_alt_fetch_hint(enhanced_head) + window[_MAX_SUMMARIZE_INPUT_CHARS:]
                 summary = await self._summarize(enhanced_window, final_url, summary_focus)
             if summary:
                 processed = "summarized"
