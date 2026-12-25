@@ -23,6 +23,7 @@ import shutil
 import socket
 import sys
 import time
+import zlib
 from base64 import b64encode
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -122,6 +123,7 @@ _CHILD_WALL_SECONDS = 45.0
 # 全插件同时最多两个：一个慢页面不耽误下一次抓取，最坏一共占 3 GB
 _CHILD_SLOTS = 2
 _PIPE_CHUNK = 64 * 1024  # Linux 管道的默认容量
+_UNPACK_PIECE = 64 * 1024  # 压缩的响应一次最多解出这么多（httpcore 每次从网络读的也是 64 KB）
 
 # 标题、摘要、日期、内容类型由网页的主人决定，进回复前截到这个长度（搜索引擎展示的摘要也不到 300 字符）；
 # 地址放宽，带签名的下载链接常有一两千字符
@@ -400,16 +402,40 @@ class _GuardedTransport(httpx.AsyncBaseTransport):
             await transport.aclose()
 
 
-class _SmallPieces(httpx.AsyncByteStream):
-    """把网络块切成 4 KB 再交给 httpx 解压：gzip 最多放大约 1000 倍，一次只会多出 4 MB（64 KB 一块时是 64 MB）。"""
+class _Unpack(httpx.AsyncByteStream):
+    """gzip / deflate 由这里解：一次最多解出 ``_UNPACK_PIECE``，压缩流一结束就结束。
 
-    def __init__(self, stream: httpx.AsyncByteStream) -> None:
+    httpx 自带的解码器一次解出多少没有上限，压缩流结束后的字节还全部攒着、每来一块整个复制一遍：一小段 gzip
+    后面跟没完没了的零，事件循环几十秒里几乎一直在忙。
+    """
+
+    def __init__(self, stream: httpx.AsyncByteStream, coding: str) -> None:
         self._stream = stream
+        self._coding = coding
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
+        # 31：带 gzip 头；MAX_WBITS：带 zlib 头的 deflate
+        decompressor = zlib.decompressobj(31 if self._coding == "gzip" else zlib.MAX_WBITS)
+        try_raw = self._coding == "deflate"
         async for chunk in self._stream:
-            for start in range(0, len(chunk), 4096):
-                yield chunk[start : start + 4096]
+            while True:
+                try:
+                    piece = decompressor.decompress(chunk, _UNPACK_PIECE)
+                except zlib.error as exc:
+                    if not try_raw:
+                        raise httpx.DecodingError(str(exc)) from exc
+                    # 有的服务器发的 deflate 不带 zlib 头；httpx 也是第一块解不开就换成这种再试
+                    decompressor, try_raw = zlib.decompressobj(-zlib.MAX_WBITS), False
+                    continue
+                try_raw = False
+                if piece:
+                    yield piece
+                    await asyncio.sleep(0)  # 网络上的一小块可能解出几十 MB：两次之间让别的事先做
+                if decompressor.eof:
+                    return
+                chunk = decompressor.unconsumed_tail
+                if not chunk and len(piece) < _UNPACK_PIECE:  # 解满了的话，里面可能还有
+                    break
 
     async def aclose(self) -> None:
         await self._stream.aclose()
@@ -430,8 +456,9 @@ async def _check_response(response: httpx.Response) -> None:
         raise httpx.DecodingError(
             f"不接受的内容编码：{_clip(', '.join(codings), _MAX_FIELD_CHARS)}", request=response.request
         )
-    if codings:
-        response.stream = _SmallPieces(response.stream)
+    if codings in (["gzip"], ["deflate"]):
+        response.stream = _Unpack(response.stream, codings[0])
+        del response.headers["content-encoding"]  # 已经在这里解了，httpx 不用再解
 
 
 async def _read_up_to(chunks: AsyncIterator[bytes], limit: int, head: bytes = b"") -> tuple[bytes, bool]:

@@ -22,6 +22,7 @@ import tempfile
 import time
 import traceback
 import zlib
+from base64 import b64decode
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -1476,6 +1477,11 @@ def _memory_mb(field: str) -> float:
     return int(status.split(field + ":")[1].split()[0]) / 1024
 
 
+async def _all(*coros) -> list:
+    """同时跑几个协程。与 ``asyncio.gather`` 不同，到被 await 时才开始：交给 ``_watched`` 时从头量起。"""
+    return await asyncio.gather(*coros)
+
+
 async def _watched(coro) -> SimpleNamespace:
     """运行 coro，同时另一个协程每 10 ms 打点。
 
@@ -1968,11 +1974,11 @@ def test_hostile_content_is_contained() -> None:
         instance._acceptable_formats = {"png", "jpeg"}  # 让 GIF 需要转码
         async with _fake_net({"evil.test": [_PUBLIC]}):
             watched = await _watched(
-                asyncio.gather(*(_fetch(instance, f"http://evil.test:{port}{path}") for path in bodies))
+                _all(*(_fetch(instance, f"http://evil.test:{port}{path}") for path in bodies))
             )
             # 公开 API 的图片路径只要尺寸与格式，同样在子进程里读
             described = await _watched(
-                asyncio.gather(*(instance.api_fetch_url(url=f"http://evil.test:{port}{path}") for path in api_paths))
+                _all(*(instance.api_fetch_url(url=f"http://evil.test:{port}{path}") for path in api_paths))
             )
         server.close()
         for result, expected in zip(described.result, ("格式 jpeg，尺寸 200x150", "图片转换超出上限"), strict=True):
@@ -2165,6 +2171,84 @@ def test_compressed_answers_are_bounded() -> None:
 
     asyncio.run(run())
     print("ok: stacked encodings refused, redirect bodies dropped, one gzip layer bounded")
+
+
+def test_gzip_followed_by_zeros_ends_with_the_stream() -> None:
+    """R1-1：一小段 gzip 后面跟没完没了的零：压缩流一结束就返回，事件循环不受影响。"""
+    png = _make_image_bytes("png", (40, 30))
+    bodies = {"/text": (b"text/html", b"<h1>fine</h1>"), "/pic": (b"image/png", png)}
+    packer = zlib.compressobj(9, zlib.DEFLATED, 31)  # 200 KB 解出 200 MB
+    bomb = b"".join(packer.compress(bytes(1 << 20)) for _ in range(200)) + packer.flush()
+
+    async def on_client(reader, writer):
+        path = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split(" ")[1]
+        kind, body = bodies.get(path, (b"image/png", b""))
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Encoding: gzip\r\n" % kind)
+        writer.write(b"Connection: close\r\n\r\n" + (bomb if path == "/bomb" else gzip.compress(body)))
+        with contextlib.suppress(ConnectionError):
+            while path != "/bomb" and not writer.is_closing():
+                writer.write(bytes(1 << 16))
+                await writer.drain()
+        writer.close()
+
+    async def run() -> None:
+        server = await asyncio.start_server(on_client, _PUBLIC, 0)
+        port = server.sockets[0].getsockname()[1]
+        instance = _direct_plugin()
+        instance._timeout = 10.0  # 总时限 20 s
+        async with _fake_net({"zero.test": [_PUBLIC]}):
+            watched = await _watched(
+                _all(*(_fetch(instance, f"http://zero.test:{port}{path}") for path in ("/text", "/pic", "/text")))
+            )
+            # 一层压缩的大正文解到下载上限为止；网络上的一块能解出全部，事件循环仍要转得动
+            bombs = await _watched(_all(*(_fetch(_direct_plugin(), f"http://zero.test:{port}/bomb") for _ in range(3))))
+        server.close()
+        for result in bombs.result:
+            assert not result["success"] and "图片超过下载大小上限" in result["content"], result["content"][:300]
+        assert bombs.stall < 0.3, bombs.stall
+        text, picture, again = watched.result
+        for result in (text, again):
+            assert result["success"] and "# fine" in result["content"], result["content"][:300]
+        assert picture["success"] and b64decode(picture["content_items"][0]["data"]) == png, picture["content"][:300]
+        assert watched.elapsed < 15 and watched.stall < 0.5 and watched.grown < 40, (
+            watched.elapsed, watched.stall, watched.grown,
+        )
+        print(f"ok: a gzip stream followed by endless zeros ends with the stream ({watched.elapsed:.1f}s)")
+
+    asyncio.run(run())
+
+
+def test_gzip_and_deflate_come_out_whole() -> None:
+    """解压改由插件做以后，gzip、带头和不带头的 deflate 解出来的正文与原文一字不差。"""
+    text = "".join(f"line {number} of an ordinary page\n" for number in range(20_000))  # 要解很多次
+    body = text.encode()
+    packed = {
+        "/gzip": ("gzip", gzip.compress(body)),
+        "/capitals": ("GZip", gzip.compress(body)),
+        "/deflate": ("deflate", zlib.compress(body)),
+        "/raw": ("deflate", zlib.compress(body)[2:-4]),
+        "/broken": ("gzip", b"not gzip at all"),
+    }
+
+    def respond(path, headers):
+        coding, data = packed[path]
+        return 200, {"Content-Type": "text/plain", "Content-Encoding": coding}, data
+
+    async def run() -> None:
+        server, port, _ = await _serve(respond)
+        instance = _direct_plugin()
+        instance._max_content_length = len(text)
+        async with _fake_net({"zip.test": [_PUBLIC]}):
+            for path in packed:
+                out = await _fetch(instance, f"http://zip.test:{port}{path}")
+                if path == "/broken":
+                    assert not out["success"] and "DecodingError" in out["content"], out["content"][:300]
+                else:
+                    assert out["success"] and out["content"].endswith("\n\n" + text), (path, out["content"][:300])
+        server.close()
+
+    asyncio.run(run())
+    print("ok: gzip and deflate answers come out whole")
 
 
 def test_long_text_is_cut_with_a_note() -> None:
