@@ -23,6 +23,7 @@ import time
 from collections.abc import Callable, Iterator
 from html.parser import HTMLParser
 from io import BytesIO
+from itertools import groupby
 from typing import Any
 from urllib.parse import urljoin
 
@@ -223,13 +224,31 @@ class _PlainText(HTMLParser):
             self.pieces.append(text)
 
 
+def _is_text(node: Any) -> bool:
+    return isinstance(node, NavigableString) and not isinstance(node, PreformattedString)
+
+
+def _join_adjacent_text(soup: BeautifulSoup) -> None:
+    """相邻的文字节点并成一段。
+
+    与 bs4 的 ``smooth()`` 结果相同；它两两拼接，几万段相邻的文字（每行一个多余的 ``</br>``）要十几秒。
+    """
+    for tag in [soup, *soup.find_all(True)]:
+        children = list(tag.contents)
+        if any(_is_text(first) and _is_text(second) for first, second in zip(children, children[1:])):
+            tag.clear()
+            for is_text, run in groupby(children, _is_text):
+                for child in ["".join(run)] if is_text else run:
+                    tag.append(child)
+
+
 def _tree_to_markdown(html: str, base_url: str, metadata: dict[str, str]) -> str:
     """剔除噪声标签、补全相对链接后将 HTML 转为 Markdown。"""
     soup = BeautifulSoup(html, "html.parser")
     metadata.update(_html_metadata(soup))
     for tag in soup(["script", "style", "noscript", "template"]):
         tag.decompose()
-    soup.smooth()  # 剔除标签后相邻的两段文字并成一段，空白才会按一段处理
+    _join_adjacent_text(soup)  # 剔除标签后相邻的两段文字并成一段，空白才会按一段处理
     for anchor in soup.find_all("a", href=True):
         anchor["href"] = _join_url(base_url, anchor["href"])
     for img in soup.find_all("img"):
@@ -642,7 +661,8 @@ def image_info(data: bytes) -> tuple[dict[str, Any], bytes]:
 
 def load_libraries(task: str) -> None:
     """只导入这项任务用到的库：启动快约 0.1 秒，缺一个库也不影响其它任务。"""
-    global BeautifulSoup, EncodingDetector, MarkdownConverter, PdfReader, Image, ImageOps, ImageSequence
+    global BeautifulSoup, EncodingDetector, NavigableString, PreformattedString, MarkdownConverter
+    global PdfReader, Image, ImageOps, ImageSequence
     if task in _IMAGE_TASKS:
         from PIL import Image, ImageOps, ImageSequence
 
@@ -655,6 +675,7 @@ def load_libraries(task: str) -> None:
     else:
         from bs4 import BeautifulSoup
         from bs4.dammit import EncodingDetector
+        from bs4.element import NavigableString, PreformattedString
         from markdownify import MarkdownConverter
 
 

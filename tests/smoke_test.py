@@ -2578,6 +2578,117 @@ def test_page_fields_cannot_blow_up_the_reply() -> None:
     print("ok: page fields, addresses and error texts are cut in the reply")
 
 
+def test_long_addresses_are_cut_in_every_result() -> None:
+    """R1-2：返回的字典里的地址与说明里一样截断；拼相对链接仍用完整地址。"""
+    path = "/" + "u" * 3000 + "/"
+    gif = _make_animated_gif_bytes((40, 30))
+
+    def respond(requested, headers):
+        if requested.startswith("/go"):
+            return 302, {"Location": path + requested[3:]}, b""
+        if requested.endswith("pic"):
+            return 200, {"Content-Type": "image/gif"}, gif
+        return 200, {"Content-Type": "text/html"}, b"<p><a href=x>link</a></p>"
+
+    def addresses(value) -> list[str]:
+        if isinstance(value, dict):
+            found = [v for k, v in value.items() if k in {"final_url", "source_url", "url", "description"} and isinstance(v, str)]
+            return found + [a for v in value.values() for a in addresses(v)]
+        return [a for v in value for a in addresses(v)] if isinstance(value, list) else []
+
+    async def run() -> None:
+        server, port, _ = await _serve(respond)
+        base = f"http://long.test:{port}"
+        instance = _direct_plugin()
+        async with _fake_net({"long.test": [_PUBLIC]}):
+            page = await _fetch(instance, base + "/gopage")
+            empty = await instance.fetch_url(url=base + "/gopage", start_char=9000)
+            picture = await _fetch(instance, base + "/gopic")
+            described = await instance.api_fetch_url(url=base + "/gopic")
+            procedure = await instance.invoke_procedure("fetch_url.fetch", "r", {"url": base + "/gopage"})
+        server.close()
+        assert f"[link]({base}{path}x)" in page["content"], page["content"][-300:]
+        assert empty["processed"] == "empty" and described["processed"] == "metadata_only"
+        results = [page, empty, picture, described, procedure["data"], procedure["metadata"]]
+        found = addresses(results)
+        assert len(found) == 9 and max(map(len, found)) < 2100, (len(found), max(map(len, found)))
+
+    asyncio.run(run())
+    print("ok: addresses are cut in every result, links are still joined to the whole address")
+
+
+def test_queue_wait_says_so() -> None:
+    """R1-3：只是没排到的转换，不说页面超出了上限。"""
+
+    async def run() -> None:
+        instance = _direct_plugin()
+        instance._child_slots = asyncio.Semaphore(0)
+        with _patched("_CHILD_WALL_SECONDS", 0.2):
+            try:
+                await instance._run_child("page", b"x")
+            except fetch_plugin.FetchUrlError as exc:
+                assert "排队超时" in str(exc) and "超出上限" not in str(exc), exc
+            else:
+                raise AssertionError("应当超时")
+
+    asyncio.run(run())
+    print("ok: a conversion that only waited says so")
+
+
+def test_first_frame_has_a_note() -> None:
+    """R1-6：动图只取了首帧时 metadata.note 与「注意」行都说明；原样回传的图没有。"""
+    gif = _make_animated_gif_bytes((64, 64))
+
+    async def run() -> None:
+        server, port, _ = await _serve(lambda path, headers: (200, {"Content-Type": "image/gif"}, gif))
+        cut, whole = _direct_plugin(), _direct_plugin()
+        cut._max_dimension = 32
+        async with _fake_net({"gif.test": [_PUBLIC]}):
+            first = await _fetch(cut, f"http://gif.test:{port}/")
+            same = await _fetch(whole, f"http://gif.test:{port}/")
+        server.close()
+        assert first["metadata"]["note"] == "动图只取了首帧" and "注意：动图只取了首帧" in first["content"], first
+        assert "note" not in same["metadata"] and "首帧" not in same["content"], same["content"]
+
+    asyncio.run(run())
+    print("ok: a picture cut to its first frame says so in metadata.note")
+
+
+def test_picture_that_stalls_at_once_is_not_handed_to_jina() -> None:
+    """R1-7：响应头说是图片、正文几个字节就停住：照实说超时。"""
+
+    async def run() -> None:
+        async def on_client(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 1000\r\n\r\n\x89PNG")
+            await writer.drain()
+            await asyncio.sleep(5)
+            writer.close()
+
+        server = await asyncio.start_server(on_client, _PUBLIC, 0)
+        jina, jina_port, jina_hits = await _serve(_text("经 jina"))
+        instance = _direct_plugin()
+        instance._jina_enabled = True
+        instance._timeout = 0.5
+        with _patched("JINA_READER_BASE", f"http://jina.test:{jina_port}/"):
+            async with _fake_net({"slow.test": [_PUBLIC], "jina.test": [_PUBLIC]}):
+                out = await _fetch(instance, f"http://slow.test:{server.sockets[0].getsockname()[1]}/")
+        server.close()
+        jina.close()
+        assert not out["success"] and "图片下载超时" in out["content"] and not jina_hits, out["content"]
+
+    asyncio.run(run())
+    print("ok: a picture that stalls in its first bytes is not turned into jina's text")
+
+
+def test_many_adjacent_text_pieces_still_give_markdown() -> None:
+    """R1-11：四万行各带一个多余的 </br>（四万段相邻的文字）照样转成 Markdown。"""
+    markdown, metadata = _page("<h1>标题</h1>" + "one ordinary line of the page</br>\n" * 40_000)
+    assert "note" not in metadata and markdown.startswith("# 标题"), (metadata, markdown[:100])
+    assert markdown.count("one ordinary line of the page") == 40_000
+    print("ok: tens of thousands of adjacent text pieces are joined in one pass")
+
+
 def main() -> int:
     failed: list[str] = []
     for name, test in list(globals().items()):

@@ -1981,12 +1981,17 @@ class FetchUrlPlugin(MaiBotPlugin):
     async def _run_child(self, task: str, data: bytes, **options: Any) -> tuple[dict[str, Any], bytes]:
         """在子进程里跑 convert_child.py 的一项任务，返回 (回答, 结果字节)。
 
-        超出上限、出错或起不来都抛 ``FetchUrlError``。取消本协程会结束子进程。
+        超出上限、出错、起不来或排队超时都抛 ``FetchUrlError``。取消本协程会结束子进程。
         """
+        started = False
         try:
             async with asyncio.timeout(_CHILD_WALL_SECONDS), self._child_slots:
+                started = True
                 answer, result = await self._talk_to_child(task, data, options)
         except TimeoutError:
+            if not started:  # 一直没轮到：不是这个页面的问题
+                self.ctx.logger.warning("转换排队超时：task=%s", task)
+                raise FetchUrlError("别的内容还在转换，这一次排队超时，请稍后再试") from None
             answer = {"over_limit": True}
         if answer.get("over_limit"):
             self.ctx.logger.warning("转换子进程超出上限：task=%s, 输入 %d 字节, %s", task, len(data), answer)
@@ -2086,6 +2091,7 @@ class FetchUrlPlugin(MaiBotPlugin):
                 response.raise_for_status()
                 final_url = str(response.url)
                 content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+                is_image = content_type.startswith("image/")  # 开头几个字节都没等到的图片，也不交给 jina
 
                 iterator = response.aiter_bytes()
                 first_chunk = b""
@@ -2778,11 +2784,12 @@ class FetchUrlPlugin(MaiBotPlugin):
                 notes.append(f"压缩质量 {info['quality']}")
         if info["downscaled"]:
             notes.append("已缩小尺寸")
-        if info["animated"] and not info["animation_preserved"]:
-            notes.append("动图只取了首帧")
         note_text = f"（{'，'.join(notes)}）" if notes else ""
+        fields = {"content_type": probe.get("content_type", "image/*"), **(metadata or {})}
+        if info["animated"] and not info["animation_preserved"]:
+            fields["note"] = "动图只取了首帧"
         page_metadata, meta_lines = _page_notice(
-            {"content_type": probe.get("content_type", "image/*"), **(metadata or {})},
+            fields,
             requested_url=url,
             final_url=probe["final_url"],
             provider="image",
@@ -2796,7 +2803,7 @@ class FetchUrlPlugin(MaiBotPlugin):
         return {
             "success": True,
             "content": content,
-            "final_url": probe["final_url"],
+            "final_url": _clip(probe["final_url"], _MAX_URL_CHARS),
             "metadata": page_metadata,
             "cached": from_cache,
             "content_items": [
@@ -2805,10 +2812,10 @@ class FetchUrlPlugin(MaiBotPlugin):
                     "data": b64encode(image_bytes).decode("ascii"),
                     "mime_type": f"image/{info['format']}",
                     "name": f"fetch_{digest}.{info['format']}",
-                    "description": f"通过 fetch_url 抓取的图片：{url}",
+                    "description": f"通过 fetch_url 抓取的图片：{_clip(url, _MAX_URL_CHARS)}",
                     "metadata": {
-                        "source_url": url,
-                        "final_url": probe["final_url"],
+                        "source_url": _clip(url, _MAX_URL_CHARS),
+                        "final_url": _clip(probe["final_url"], _MAX_URL_CHARS),
                         "original_format": info["original_format"],
                         "original_size": info["original_size"],
                         "output_size": len(image_bytes),
@@ -2868,7 +2875,7 @@ class FetchUrlPlugin(MaiBotPlugin):
             return {
                 "success": True,
                 "content": notice + "\n\n" + description,
-                "final_url": final_url,
+                "final_url": _clip(final_url, _MAX_URL_CHARS),
                 "metadata": page_metadata,
                 "cached": from_cache,
                 "processed": "described",
@@ -2887,7 +2894,7 @@ class FetchUrlPlugin(MaiBotPlugin):
         return {
             "success": True,
             "content": "\n".join(notice_lines),
-            "final_url": final_url,
+            "final_url": _clip(final_url, _MAX_URL_CHARS),
             "metadata": page_metadata,
             "cached": from_cache,
             "processed": "metadata_only",
@@ -2939,7 +2946,7 @@ class FetchUrlPlugin(MaiBotPlugin):
                 "returned_range": [start, end],
                 "processed": "empty",
                 "provider": provider,
-                "final_url": final_url,
+                "final_url": _clip(final_url, _MAX_URL_CHARS),
                 "metadata": page_metadata,
                 "cached": from_cache,
             }
@@ -2996,7 +3003,7 @@ class FetchUrlPlugin(MaiBotPlugin):
             "returned_range": [start, end],
             "processed": processed,
             "provider": provider,
-            "final_url": final_url,
+            "final_url": _clip(final_url, _MAX_URL_CHARS),
             "metadata": page_metadata,
             "cached": from_cache,
         }
