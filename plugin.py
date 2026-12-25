@@ -18,6 +18,7 @@ import json
 import math
 import re
 import shutil
+import socket
 import time
 from base64 import b64encode
 from collections import OrderedDict
@@ -30,6 +31,7 @@ from pathlib import Path
 from types import UnionType
 from typing import Any, Literal, Union, get_args, get_origin
 from urllib.parse import urljoin, urlparse
+from urllib.request import getproxies, proxy_bypass
 
 import httpx
 from bs4 import BeautifulSoup
@@ -104,6 +106,9 @@ _MAX_SUMMARIZE_INPUT_CHARS = 60000
 
 # 描述缓存延迟写盘秒数
 _CACHE_FLUSH_DELAY_SECONDS = 5.0
+
+# NAT64 公知前缀（RFC 6052），低 32 位是 IPv4 地址
+_NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
 
 DEFAULT_ALT_TEXT_PROMPT = (
     "请用中文详细描述这张图片的内容。请留意其主题、直观感受，输出为一段平文本，"
@@ -372,19 +377,112 @@ def _pdf_to_markdown_blocking(data: bytes) -> tuple[str, dict[str, str]]:
 
 
 def _is_private_address(address: str) -> bool:
-    """判断 IP 字符串是否属于内网 / 环回 / 链路本地 / 保留地址。"""
+    """判断 IP 字符串是否不是公网单播地址（内网 / 环回 / 链路本地 / 运营商级 NAT / 保留 / 多播）。"""
     try:
         ip_obj = ipaddress.ip_address(address)
     except ValueError:
         return False
+    if ip_obj.version == 6:
+        # IPv4 映射 / 6to4 / NAT64 按内嵌的 IPv4 判断
+        embedded = ip_obj.ipv4_mapped or ip_obj.sixtofour
+        if embedded is None and ip_obj in _NAT64_PREFIX:
+            embedded = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+        if embedded is not None:
+            ip_obj = embedded
     return bool(
-        ip_obj.is_private
-        or ip_obj.is_loopback
-        or ip_obj.is_link_local
-        or ip_obj.is_reserved
+        not ip_obj.is_global
         or ip_obj.is_multicast
-        or ip_obj.is_unspecified
+        or ip_obj.is_reserved
+        or getattr(ip_obj, "is_site_local", False)
     )
+
+
+# --------------------------------------------------------------------------- #
+# 网络：SSRF 防护与正文读取
+# --------------------------------------------------------------------------- #
+
+
+async def _resolve_public(host: str) -> list[str]:
+    """解析 host（httpx 实际要连接的 ASCII 名或 IP 字面量），任一结果不是公网地址即拒绝。"""
+    if not host:
+        raise FetchUrlError("无法解析目标主机名")
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError) as exc:
+        raise FetchUrlError(f"域名解析失败：{host}（{_format_exception(exc)}）") from exc
+    addresses = list(dict.fromkeys(str(info[4][0]) for info in infos))
+    if any(_is_private_address(address) for address in addresses):
+        raise FetchUrlError(
+            f"目标地址 {host} 解析到内网/保留地址，已被安全策略拦截"
+            "（可在配置 fetch.allow_private_networks 中放行）"
+        )
+    return addresses
+
+
+class _GuardedTransport(httpx.AsyncBaseTransport):
+    """SSRF 防护传输层：检查过的地址就是实际连接的地址，重定向的每一跳同样经过这里。
+
+    直连时把 httpx 要用的 ASCII 主机名只解析一次，全部结果须为公网地址，然后连接这些 IP 本身；
+    Host 头、TLS 的 SNI 与证书校验仍用主机名。经代理时域名由代理解析，这里只能在发出前按本机
+    解析结果检查一次。
+    """
+
+    def __init__(self, proxy: str) -> None:
+        self._proxy = proxy
+        self._transports: dict[str, httpx.AsyncHTTPTransport] = {}
+
+    def _proxy_for(self, url: httpx.URL) -> str:
+        """传了 transport 后 httpx 不再读环境变量代理，这里按它的默认行为补上。"""
+        if self._proxy:
+            return self._proxy
+        env = getproxies()
+        proxy = env.get(url.scheme) or env.get("all") or ""
+        if not proxy or proxy_bypass(url.raw_host.decode("ascii")):
+            return ""
+        return proxy if "://" in proxy else f"http://{proxy}"
+
+    def _transport_for(self, proxy: str) -> httpx.AsyncHTTPTransport:
+        transport = self._transports.get(proxy)
+        if transport is None:
+            if proxy:
+                transport = httpx.AsyncHTTPTransport(proxy=proxy)
+            else:
+                # 直连按 IP 建连接，所以不能复用：否则为 a.example 校验过证书的连接会被拿去请求
+                # 解析到同一 IP 的 b.example。max_connections=100 是 httpx 的默认值
+                transport = httpx.AsyncHTTPTransport(
+                    limits=httpx.Limits(max_connections=100, max_keepalive_connections=0)
+                )
+            self._transports[proxy] = transport
+        return transport
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        host = request.url.raw_host.decode("ascii")
+        addresses = await _resolve_public(host)
+        proxy = self._proxy_for(request.url)
+        transport = self._transport_for(proxy)
+        if proxy:
+            return await transport.handle_async_request(request)
+        # 逐个地址尝试（没有 happy eyeballs），IPv4 在前：常见故障是 IPv6 路由丢包，
+        # 先试它会每个请求都等满连接超时；没有路由的地址族则立即失败，不耽误下一个
+        addresses.sort(key=lambda address: ":" in address)
+        for index, address in enumerate(addresses, start=1):
+            pinned = httpx.Request(
+                request.method,
+                request.url.copy_with(host=address),
+                headers=request.headers,  # Host 头仍是原主机名
+                stream=request.stream,
+                extensions={**request.extensions, "sni_hostname": host},
+            )
+            try:
+                return await transport.handle_async_request(pinned)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if index == len(addresses):
+                    raise
+        raise FetchUrlError(f"域名解析失败：{host}")
+
+    async def aclose(self) -> None:
+        for transport in self._transports.values():
+            await transport.aclose()
 
 
 # --------------------------------------------------------------------------- #
@@ -2277,8 +2375,13 @@ class FetchUrlPlugin(MaiBotPlugin):
     # HTTP 基础设施
     # ------------------------------------------------------------------ #
     def _build_client(self, timeout: float | None = None) -> httpx.AsyncClient:
-        """构建带 SSRF 防护钩子的 HTTP 客户端。"""
+        """构建 HTTP 客户端；未放行内网时所有请求都经 ``_GuardedTransport``。"""
         effective_timeout = timeout if timeout is not None else self._timeout
+        network: dict[str, Any] = (
+            {"proxy": self._proxy or None}
+            if self._allow_private_networks
+            else {"transport": _GuardedTransport(self._proxy)}
+        )
         return httpx.AsyncClient(
             headers={
                 "User-Agent": self._user_agent,
@@ -2286,36 +2389,8 @@ class FetchUrlPlugin(MaiBotPlugin):
             },
             timeout=httpx.Timeout(effective_timeout, connect=min(effective_timeout, 10.0)),
             follow_redirects=True,
-            proxy=self._proxy or None,
-            event_hooks={"request": [self._ssrf_request_hook]},
+            **network,
         )
-
-    async def _ssrf_request_hook(self, request: httpx.Request) -> None:
-        """请求钩子：每一跳（含重定向目标）都执行内网地址检查。"""
-        await self._assert_host_allowed(str(request.url.host or ""))
-
-    async def _assert_host_allowed(self, host: str) -> None:
-        """校验目标主机不属于内网 / 保留地址（除非配置放行）。"""
-        if self._allow_private_networks:
-            return
-        if not host:
-            raise FetchUrlError("无法解析目标主机名")
-        stripped_host = host.strip("[]")
-        try:
-            ipaddress.ip_address(stripped_host)
-            addresses = [stripped_host]
-        except ValueError:
-            try:
-                infos = await asyncio.get_running_loop().getaddrinfo(stripped_host, None)
-            except OSError as exc:
-                raise FetchUrlError(f"域名解析失败：{stripped_host}（{_format_exception(exc)}）") from exc
-            addresses = [str(info[4][0]) for info in infos]
-        for address in addresses:
-            if _is_private_address(address):
-                raise FetchUrlError(
-                    f"目标地址 {stripped_host} 解析到内网/保留地址，已被安全策略拦截"
-                    "（可在配置 fetch.allow_private_networks 中放行）"
-                )
 
     def _cookie_header_for(self, url: str) -> str:
         """根据全局与按域名 Cookie 配置，拼出适用于该 URL 的 Cookie 字符串。"""
@@ -2331,7 +2406,8 @@ class FetchUrlPlugin(MaiBotPlugin):
     def _fetch_cache_key(self, url: str) -> str:
         """按 URL、User-Agent 与 Cookie 生成抓取缓存键。"""
         cookie_header = self._cookie_header_for(url)
-        raw = f"{url.strip()}\n{self._user_agent}\n{cookie_header}"
+        # 带上内网开关：放行时抓到的内网页面，关掉开关后不得再从缓存返回
+        raw = f"{url.strip()}\n{self._user_agent}\n{cookie_header}\n{self._allow_private_networks}"
         return sha256(raw.encode("utf-8")).hexdigest()
 
     def _store_fetch_cache(self, cache_key: str, payload: dict[str, Any]) -> None:
@@ -2921,7 +2997,6 @@ class FetchUrlPlugin(MaiBotPlugin):
             raise FetchUrlError("仅支持 http/https 协议的 URL")
         if not parsed.hostname:
             raise FetchUrlError("URL 缺少有效的主机名")
-        await self._assert_host_allowed(parsed.hostname)
 
         cache_key = self._fetch_cache_key(url)
         if self._fetch_cache_enabled and self._fetch_cache is not None:

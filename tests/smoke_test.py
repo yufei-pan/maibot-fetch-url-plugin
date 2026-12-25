@@ -7,10 +7,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import ipaddress
 import json
+import os
+import socket
+import ssl
 import sys
+import time
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import tomllib
 
@@ -560,16 +567,14 @@ def test_private_address_detection() -> None:
     assert fetch_plugin._is_private_address("169.254.1.1") is True
     assert fetch_plugin._is_private_address("::1") is True
     assert fetch_plugin._is_private_address("8.8.8.8") is False
+    assert fetch_plugin._is_private_address("100.64.0.1") is True
     print("ok: private address detection")
 
 
 def test_ssrf_guard() -> None:
-    instance = fetch_plugin.create_plugin()
-    instance._allow_private_networks = False
-
     async def run() -> None:
         try:
-            await instance._assert_host_allowed("127.0.0.1")
+            await fetch_plugin._resolve_public("127.0.0.1")
         except fetch_plugin.FetchUrlError:
             return
         raise AssertionError("内网地址未被拦截")
@@ -774,10 +779,6 @@ def test_fetch_url_impl_respects_return_image_flag() -> None:
             calls.append("bytes")
             return {"success": True, "content": "img", "content_items": [{"content_type": "image"}]}
 
-        async def allow(_host: str) -> None:
-            return None
-
-        instance._assert_host_allowed = allow  # type: ignore[method-assign]
         instance._probe_url = fake_probe  # type: ignore[method-assign]
         instance._build_image_describe_result = fake_describe_result  # type: ignore[method-assign]
         instance._build_image_result = fake_image_result  # type: ignore[method-assign]
@@ -894,6 +895,383 @@ def test_llm_generate_listing_failure_keeps_task_name() -> None:
     print("ok: fetch-url LLM keeps task_name when listing fails")
 
 
+# --------------------------------------------------------------------------- #
+# 本机假网络：真实的本地服务器 + 桩解析器。127.0.0.2 充当“公网”，127.0.0.1 是内网。
+# --------------------------------------------------------------------------- #
+
+_PUBLIC = "127.0.0.2"
+_INTERNAL = "127.0.0.1"
+_PROXY_ENV = {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
+
+
+@contextlib.contextmanager
+def _patched(name: str, value: object):
+    """临时替换插件模块里的一个名字（原版没有的名字也可以设置）。"""
+    missing = object()
+    old = getattr(fetch_plugin, name, missing)
+    setattr(fetch_plugin, name, value)
+    try:
+        yield
+    finally:
+        if old is missing:
+            delattr(fetch_plugin, name)
+        else:
+            setattr(fetch_plugin, name, old)
+
+
+@contextlib.asynccontextmanager
+async def _fake_net(names: dict, public: tuple[str, ...] = (_PUBLIC,)):
+    """names：域名 → 地址列表，或每次查询调用一次的函数。public 里的回环地址视为公网。
+
+    只允许连接本机，任何别的地址一律记录并拒绝。
+    """
+    loop = asyncio.get_running_loop()
+    lookups: list[str] = []
+    connects: list[str] = []
+    real_connect = loop.create_connection
+    real_is_private = fetch_plugin._is_private_address
+    saved_env = {key: os.environ.pop(key) for key in list(os.environ) if key.lower() in _PROXY_ENV}
+
+    async def getaddrinfo(host, port, *, family=0, type=0, proto=0, flags=0):
+        # 与 socket.getaddrinfo 一致：str 主机名按 IDNA 2003 编码（ß → ss）
+        name = host.decode("ascii") if isinstance(host, bytes) else host.encode("idna").decode("ascii")
+        try:
+            addresses = [str(ipaddress.ip_address(name))]
+        except ValueError:
+            lookups.append(name)
+            answer = names.get(name)
+            if answer is None:
+                raise socket.gaierror(socket.EAI_NONAME, "unknown test name") from None
+            addresses = answer() if callable(answer) else answer
+        return [
+            (socket.AF_INET6 if ":" in a else socket.AF_INET, socket.SOCK_STREAM, 6, "", (a, port or 0))
+            for a in addresses
+        ]
+
+    async def create_connection(factory, host=None, port=None, **kwargs):
+        connects.append(host)
+        if not (host.startswith("127.") or host == "::1"):
+            raise OSError("测试只允许连接本机")
+        return await real_connect(factory, host, port, **kwargs)
+
+    loop.getaddrinfo = getaddrinfo
+    loop.create_connection = create_connection
+    try:
+        with _patched("_is_private_address", lambda a: a not in public and real_is_private(a)):
+            yield SimpleNamespace(lookups=lookups, connects=connects)
+    finally:
+        os.environ.update(saved_env)
+
+
+async def _serve(respond, host: str = _PUBLIC, port: int = 0, ssl_context=None):
+    """本地 HTTP 服务器（保持连接）。respond(path, headers) → (状态码, 响应头, 正文)。"""
+    hits: list[tuple[str, dict]] = []
+
+    async def on_client(reader, writer):
+        try:
+            while True:
+                head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")
+                path = head[0].split(" ")[1]
+                headers = {
+                    key.lower(): value.strip()
+                    for key, _, value in (line.partition(":") for line in head[1:] if line)
+                }
+                hits.append((path, headers))
+                status, extra, body = respond(path, headers)
+                lines = [f"HTTP/1.1 {status} X", f"Content-Length: {len(body)}"]
+                lines += [f"{key}: {value}" for key, value in extra.items()]
+                writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body)
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError, ssl.SSLError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(on_client, host, port, ssl=ssl_context)
+    return server, server.sockets[0].getsockname()[1], hits
+
+
+def _text(body: str, content_type: str = "text/plain; charset=utf-8", status: int = 200):
+    return lambda path, headers: (status, {"Content-Type": content_type}, body.encode("utf-8"))
+
+
+def _redirect(location: str):
+    return lambda path, headers: (302, {"Location": location}, b"")
+
+
+def _direct_plugin():
+    """不走 jina、默认拦截内网的插件实例。"""
+    instance = fetch_plugin.create_plugin()
+    noop = lambda *_a, **_k: None
+    instance._set_context(SimpleNamespace(logger=SimpleNamespace(warning=noop, error=noop, info=noop)))
+    instance._jina_enabled = False
+    instance._allow_private_networks = False
+    return instance
+
+
+async def _fetch(instance, url: str) -> dict:
+    return await instance._invoke_fetch_url(
+        url=url,
+        start_char=0,
+        end_char=-1,
+        on_exceed="truncate",
+        summary_focus="",
+        return_image=True,
+    )
+
+
+async def _leak_attempt(names: dict, url_host: str, public_respond=None) -> tuple[dict, list, list]:
+    """内网与“公网”服务器用同一端口；返回 (抓取结果, 内网收到的请求, 公网收到的请求)。"""
+    inner, port, inner_hits = await _serve(_text("INTERNAL-SECRET"), host=_INTERNAL)
+    outer, _, outer_hits = await _serve(public_respond or _text("public page"), port=port)
+    try:
+        async with _fake_net(names):
+            result = await _fetch(_direct_plugin(), f"http://{url_host}:{port}/x")
+        return result, inner_hits, outer_hits
+    finally:
+        inner.close()
+        outer.close()
+
+
+def test_ssrf_idna_name_checked_is_name_connected() -> None:
+    """ß 的 IDNA 2003 写法是 ss，IDNA 2008 是 xn--zca：检查与连接必须是同一个名字。"""
+    names = {"ss.evil.test": [_PUBLIC], "xn--zca.evil.test": [_INTERNAL]}
+    result, inner_hits, _ = asyncio.run(_leak_attempt(names, "ß.evil.test"))
+    assert not inner_hits, "请求到达了内网服务器"
+    assert "INTERNAL-SECRET" not in result["content"]
+    print("ok: SSRF guard checks the same IDNA name it connects to")
+
+
+def test_ssrf_dns_answer_changes_between_lookups() -> None:
+    """DNS 重绑定：前两次回答公网地址，之后回答内网地址。"""
+    answers = iter([[_PUBLIC], [_PUBLIC]])
+    names = {"rebind.test": lambda: next(answers, [_INTERNAL])}
+    result, inner_hits, outer_hits = asyncio.run(_leak_attempt(names, "rebind.test"))
+    assert not inner_hits, "请求到达了内网服务器"
+    assert result["success"] and "public page" in result["content"]
+    assert len(outer_hits) == 1
+    print("ok: SSRF guard connects to the address it vetted (DNS rebinding)")
+
+
+def test_ssrf_carrier_grade_nat_refused() -> None:
+    for address in ("100.64.0.1", "100.100.100.200", "100.127.255.254"):
+        assert fetch_plugin._is_private_address(address) is True, address
+
+    async def run() -> None:
+        async with _fake_net({"cgnat.test": ["100.64.0.1"]}) as net:
+            result = await _fetch(_direct_plugin(), "http://cgnat.test/")
+        assert not result["success"] and "安全策略拦截" in result["content"], result["content"]
+        assert not net.connects, f"不应发起连接：{net.connects}"
+
+    asyncio.run(run())
+    print("ok: SSRF guard refuses 100.64.0.0/10")
+
+
+def test_ssrf_any_private_answer_refused() -> None:
+    async def run() -> None:
+        async with _fake_net({"mixed.test": [_PUBLIC, "10.0.0.1"]}) as net:
+            result = await _fetch(_direct_plugin(), "http://mixed.test/")
+        assert not result["success"] and "安全策略拦截" in result["content"], result["content"]
+        assert not net.connects
+
+    asyncio.run(run())
+    print("ok: SSRF guard refuses a name with any non-global answer")
+
+
+def test_ssrf_redirect_to_internal_refused() -> None:
+    async def run() -> None:
+        inner, port, inner_hits = await _serve(_text("INTERNAL-SECRET"), host=_INTERNAL)
+        for location in (f"http://{_INTERNAL}:{port}/s", f"http://inside.test:{port}/s"):
+            outer, outer_port, _ = await _serve(_redirect(location))
+            async with _fake_net({"public.test": [_PUBLIC], "inside.test": [_INTERNAL]}):
+                result = await _fetch(_direct_plugin(), f"http://public.test:{outer_port}/")
+            outer.close()
+            assert not result["success"] and "安全策略拦截" in result["content"], result["content"]
+        inner.close()
+        assert not inner_hits
+
+    asyncio.run(run())
+    print("ok: SSRF guard checks every redirect hop")
+
+
+def test_ssrf_ipv6_forms() -> None:
+    refused = (
+        "::1",
+        "::ffff:127.0.0.1",
+        "::ffff:10.0.0.1",
+        "::ffff:100.64.0.1",
+        "2002:7f00:1::",
+        "2002:a00:1::1",
+        "64:ff9b::7f00:1",
+        "64:ff9b::a9fe:a9fe",
+        "::7f00:1",
+        "fec0::1",
+        "fd00::1",
+        "fe80::1",
+        "ff02::1",
+        "224.0.0.1",
+    )
+    for address in refused:
+        assert fetch_plugin._is_private_address(address) is True, address
+    # IPv4 映射 / 6to4 / NAT64 按内嵌的 IPv4 判断：内嵌公网地址的放行
+    for address in ("::ffff:8.8.8.8", "64:ff9b::808:808", "2002:808:808::1", "2606:4700:4700::1111"):
+        assert fetch_plugin._is_private_address(address) is False, address
+
+    async def run() -> None:
+        inner, port, inner_hits = await _serve(_text("INTERNAL-SECRET"), host=_INTERNAL)
+        async with _fake_net({}):
+            result = await _fetch(_direct_plugin(), f"http://[::ffff:127.0.0.1]:{port}/")
+        inner.close()
+        assert not result["success"] and "安全策略拦截" in result["content"], result["content"]
+        assert not inner_hits
+
+    asyncio.run(run())
+    print("ok: SSRF guard handles IPv6 forms of IPv4 addresses")
+
+
+def test_tls_certificate_checked_against_name() -> None:
+    """连接的是 IP，证书与 SNI 仍按域名；同一 IP 上的另一个域名不得复用这条连接。"""
+    try:
+        import trustme
+    except ImportError:
+        print("skip: trustme not installed")
+        return
+
+    async def run() -> None:
+        authority = trustme.CA()
+        server_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        authority.issue_cert("public.test").configure_cert(server_context)
+        sni: list[str] = []
+        server_context.sni_callback = lambda _obj, name, _ctx: sni.append(name)
+
+        def respond(path, headers):
+            if path == "/hop":
+                return 302, {"Location": f"https://other.test:{port}/"}, b""
+            return 200, {"Content-Type": "text/plain"}, b"over tls"
+
+        server, port, hits = await _serve(respond, ssl_context=server_context)
+        with authority.cert_pem.tempfile() as ca_path:
+            old = os.environ.get("SSL_CERT_FILE")
+            os.environ["SSL_CERT_FILE"] = ca_path
+            try:
+                async with _fake_net({"public.test": [_PUBLIC], "other.test": [_PUBLIC]}):
+                    good = await _fetch(_direct_plugin(), f"https://public.test:{port}/")
+                    assert good["success"] and "over tls" in good["content"], good["content"]
+                    assert sni == ["public.test"], sni
+                    assert hits[0][1]["host"] == f"public.test:{port}"
+
+                    wrong = await _fetch(_direct_plugin(), f"https://other.test:{port}/")
+                    assert not wrong["success"] and "CERTIFICATE_VERIFY_FAILED" in wrong["content"], wrong["content"]
+
+                    hopped = await _fetch(_direct_plugin(), f"https://public.test:{port}/hop")
+                    assert not hopped["success"] and "CERTIFICATE_VERIFY_FAILED" in hopped["content"], hopped["content"]
+            finally:
+                if old is None:
+                    os.environ.pop("SSL_CERT_FILE", None)
+                else:
+                    os.environ["SSL_CERT_FILE"] = old
+                server.close()
+
+    asyncio.run(run())
+    print("ok: TLS SNI, Host and certificate check use the name, not the pinned IP")
+
+
+def test_public_fetch_through_guard() -> None:
+    """正常链接照常工作：网页、图片、重定向、多地址回退、两种代理、放行内网。"""
+
+    async def run() -> None:
+        png = _make_image_bytes("png", (40, 30))
+
+        def respond(path, headers):
+            if path == "/i.png":
+                return 200, {"Content-Type": "image/png"}, png
+            if path == "/go":
+                return 302, {"Location": "/page"}, b""
+            return 200, {"Content-Type": "text/html; charset=utf-8"}, "<h1>正常页面</h1>".encode()
+
+        server, port, hits = await _serve(respond)
+        proxy, proxy_port, proxy_hits = await _serve(_text("via proxy"), host=_INTERNAL)
+        inner, inner_port, _ = await _serve(_text("lan page"), host=_INTERNAL)
+        names = {"public.test": [_PUBLIC], "two.test": ["127.0.0.3", _PUBLIC], "inside.test": [_INTERNAL]}
+        async with _fake_net(names, public=(_PUBLIC, "127.0.0.3")):
+            page = await _fetch(_direct_plugin(), f"http://public.test:{port}/go")
+            assert page["success"] and "# 正常页面" in page["content"], page["content"]
+            assert page["final_url"] == f"http://public.test:{port}/page"
+
+            image = await _fetch(_direct_plugin(), f"http://public.test:{port}/i.png")
+            assert image["success"] and image["content_items"][0]["mime_type"] == "image/png"
+
+            second = await _fetch(_direct_plugin(), f"http://two.test:{port}/page")
+            assert second["success"], second["content"]
+
+            configured = _direct_plugin()
+            configured._proxy = f"http://{_INTERNAL}:{proxy_port}"
+            out = await _fetch(configured, "http://public.test/configured")
+            assert out["success"] and "via proxy" in out["content"], out["content"]
+            out = await _fetch(configured, "http://inside.test/configured")
+            assert not out["success"] and "安全策略拦截" in out["content"], out["content"]
+
+            os.environ["http_proxy"] = f"{_INTERNAL}:{proxy_port}"
+            try:
+                out = await _fetch(_direct_plugin(), "http://public.test/from-env")
+                assert out["success"] and "via proxy" in out["content"], out["content"]
+                out = await _fetch(_direct_plugin(), "http://inside.test/from-env")
+                assert not out["success"] and "安全策略拦截" in out["content"], out["content"]
+                os.environ["no_proxy"] = "public.test"
+                out = await _fetch(_direct_plugin(), f"http://public.test:{port}/page")
+                assert out["success"] and "# 正常页面" in out["content"], out["content"]
+            finally:
+                os.environ.pop("http_proxy", None)
+                os.environ.pop("no_proxy", None)
+            assert [path for path, _ in proxy_hits] == [
+                "http://public.test/configured",
+                "http://public.test/from-env",
+            ], proxy_hits
+
+            allowed = _direct_plugin()
+            allowed._allow_private_networks = True
+            out = await _fetch(allowed, f"http://inside.test:{inner_port}/")
+            assert out["success"] and "lan page" in out["content"], out["content"]
+        for item in (server, proxy, inner):
+            item.close()
+
+    asyncio.run(run())
+    print("ok: public fetches, redirects, proxies and allow_private_networks still work")
+
+
+def test_ipv4_tried_before_ipv6() -> None:
+    async def run() -> None:
+        server, port, _ = await _serve(_text("dual stack"))
+        v6 = ["2001:4860:4860::8888", "2606:4700:4700::1111"]
+        async with _fake_net({"dual.test": [*v6, _PUBLIC], "v6.test": [*v6]}) as net:
+            out = await _fetch(_direct_plugin(), f"http://dual.test:{port}/")
+            assert out["success"] and net.connects == [_PUBLIC], (out["content"], net.connects)
+            net.connects.clear()
+            out = await _fetch(_direct_plugin(), f"http://v6.test:{port}/")  # 连不上：每个地址都试过
+            assert not out["success"] and net.connects == v6, (out["content"], net.connects)
+        server.close()
+
+    asyncio.run(run())
+    print("ok: IPv4 addresses are tried first, all of them before giving up")
+
+
+def test_cached_private_page_not_served_after_guard_turned_on() -> None:
+    async def run() -> None:
+        inner, port, _ = await _serve(_text("lan page"), host=_INTERNAL)
+        async with _fake_net({"inside.test": [_INTERNAL]}):
+            instance = _direct_plugin()
+            instance._fetch_cache = fetch_plugin.FetchResultCache(8, 600)
+            instance._allow_private_networks = True
+            assert (await _fetch(instance, f"http://inside.test:{port}/"))["success"]
+            instance._allow_private_networks = False
+            out = await _fetch(instance, f"http://inside.test:{port}/")
+        inner.close()
+        assert not out["success"] and "lan page" not in out["content"], out["content"]
+
+    asyncio.run(run())
+    print("ok: cache entries fetched with private networks allowed are not reused after")
+
+
 def main() -> None:
     import tempfile
 
@@ -938,6 +1316,16 @@ def main() -> None:
     test_cookie_matching()
     test_html_to_markdown()
     test_windowing_semantics()
+    test_ssrf_idna_name_checked_is_name_connected()
+    test_ssrf_dns_answer_changes_between_lookups()
+    test_ssrf_carrier_grade_nat_refused()
+    test_ssrf_any_private_answer_refused()
+    test_ssrf_redirect_to_internal_refused()
+    test_ssrf_ipv6_forms()
+    test_tls_certificate_checked_against_name()
+    test_public_fetch_through_guard()
+    test_ipv4_tried_before_ipv6()
+    test_cached_private_page_not_served_after_guard_turned_on()
     print("\n全部冒烟测试通过")
 
 
