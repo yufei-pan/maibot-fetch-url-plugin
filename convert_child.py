@@ -27,8 +27,8 @@ from urllib.parse import urljoin
 
 _STARTED = time.monotonic()
 
-# 上限由父进程给出（数值与理由见 plugin.py 的 _CHILD_LIMITS），这里的初值只在测试直接导入时使用
-_limits: dict[str, float] = {"soft_seconds": 15.0, "text_chars": 4 * 1024 * 1024}
+# 上限由父进程给出，数值与理由见 plugin.py 的 _CHILD_LIMITS
+_limits: dict[str, int] = {}
 
 _IMAGE_TASKS = ("inbound_image", "vlm_image", "image_info")
 
@@ -77,8 +77,8 @@ def _soft_deadline() -> Iterator[None]:
             wait = 1.0  # 析构函数里抛出的异常会丢：没停下来就一秒后再打断一次
 
     signal.signal(signal.SIGINT, interrupt)
-    threading.Thread(target=watch, daemon=True).start()
     try:
+        threading.Thread(target=watch, daemon=True).start()
         yield
     finally:
         done.set()
@@ -309,6 +309,16 @@ def _open_image(data: bytes) -> Image.Image:
     return image
 
 
+def _has_second_frame(data: bytes) -> bool:
+    """是不是动图 / 多页图。不问总帧数：TIFF 要逐帧走完才知道，几十万帧要走很久。"""
+    with Image.open(BytesIO(data)) as image:
+        try:
+            image.seek(1)
+        except EOFError:
+            return False
+    return True
+
+
 def _flatten_for_jpeg(image: Image.Image) -> Image.Image:
     """JPEG 不支持透明通道，将带 alpha 的图片平铺到白色背景。"""
     if image.mode in {"RGBA", "LA", "PA"} or (image.mode == "P" and "transparency" in image.info):
@@ -421,7 +431,7 @@ def inbound_image(
     """
     image = _open_image(data)
     source = {"original_format": _normalize_image_format(image.format) or "unknown", "original_size": len(data)}
-    animated = getattr(image, "n_frames", 1) > 1
+    animated = _has_second_frame(data)
     oversized = max(image.size) > max_dimension
     if source["original_format"] in acceptable_formats and len(data) <= max_image_size and not oversized:
         return {
@@ -574,15 +584,16 @@ def vlm_image(
         animated_policy == "keep_animated"
         and convert_format in _ANIMATED_CAPABLE_FORMATS
         and getattr(image, "is_animated", False)
-        and image.n_frames <= (max_animation_frames or math.inf)
     ):
+        encoded = b""
         try:
             with _soft_deadline():
-                encoded = _encode_animated(image, convert_format, max_quality)
-            if len(encoded) <= target_image_size:
-                return _image_answer(encoded, convert_format, source=source)
+                if not max_animation_frames or image.n_frames <= max_animation_frames:
+                    encoded = _encode_animated(image, convert_format, max_quality)
         except (Exception, _TooSlow):
             pass  # 太慢、内存不够或各帧尺寸不一：只取首帧
+        if encoded and len(encoded) <= target_image_size:
+            return _image_answer(encoded, convert_format, source=source)
         image = _open_image(data)
 
     # EXIF 方向必须先转正：转码后 EXIF 会丢失
@@ -656,7 +667,7 @@ def _run(task: str, options: dict[str, Any], data: bytes) -> tuple[dict[str, Any
         return {"error": f"{label}（{type(exc).__name__}: {str(exc)[:300]}）"}, b""
     if isinstance(result, bytes):
         return answer, result
-    limit = int(_limits["text_chars"])
+    limit = _limits["text_chars"]
     if len(result) > limit:
         cut = f"转换后的正文超过 {limit} 字符，只保留了开头部分"
         answer["note"] = f"{answer['note']}；{cut}" if answer["note"] else cut

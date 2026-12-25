@@ -9,13 +9,19 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gzip
+import inspect
 import ipaddress
 import json
 import os
 import socket
 import ssl
+import struct
+import subprocess
 import sys
+import tempfile
 import time
+import traceback
+import zlib
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,7 +36,7 @@ from PIL import Image
 import plugin as fetch_plugin
 
 _INBOUND = dict(
-    acceptable_formats={"jpeg", "png", "gif", "webp"},
+    acceptable_formats=["jpeg", "png", "gif", "webp"],
     convert_format="webp",
     max_image_size=16 * 1024 * 1024,
     max_dimension=4096,
@@ -39,6 +45,7 @@ _INBOUND = dict(
 )
 
 _VLM = dict(
+    min_dimension=1,
     convert_format="webp",
     target_image_size=1024 * 1024,
     max_dimension=2048,
@@ -47,6 +54,20 @@ _VLM = dict(
     animated_policy="keep_animated",
     max_animation_frames=512,
 )
+
+
+def _child(task: str, data: bytes, **options: object) -> tuple[dict, bytes]:
+    """在真实的子进程里跑一项转换，返回 (回答, 结果字节)。"""
+    return asyncio.run(_direct_plugin()._run_child(task, data, **options))
+
+
+def _page(text: str, content_type: str = "text/html") -> tuple[str, dict]:
+    """转换一个页面，返回 (Markdown, 元信息)。"""
+    probe = {
+        "data": text.encode(), "content_type": content_type, "encoding": None,
+        "final_url": "https://example.com/base/", "note": "",
+    }
+    return asyncio.run(_direct_plugin()._page_to_markdown(probe))
 
 
 def _make_image_bytes(fmt: str, size: tuple[int, int], noisy: bool = False) -> bytes:
@@ -325,13 +346,16 @@ def test_fetch_result_cache_ttl() -> None:
 
 
 def test_json_format_and_metadata() -> None:
-    raw = '{"title":"示例","description":"说明","count":3}'
-    formatted = fetch_plugin._format_json_as_markdown(raw)
-    assert formatted.startswith("```json")
+    formatted, metadata = _page('{"title":"示例","description":"说明","count":3}', "application/json")
+    assert formatted.startswith("```json") and formatted.endswith("```")
     assert '"title": "示例"' in formatted
-    metadata = fetch_plugin._metadata_from_json_text(raw)
     assert metadata["title"] == "示例"
     assert metadata["description"] == "说明"
+    # 不是 JSON、整数超过 Python 的位数上限、嵌套太深：原样给出
+    for text in ("[oops", "[" + "9" * 5000 + "]", "[" * 100_000 + "]" * 100_000):
+        assert _page(text, "application/json")[0] == text
+    # 落单的代理字符不能让结果编码失败
+    assert "a?b" in _page('{"title": "a\\ud800b"}', "application/json")[1]["title"]
     print("ok: JSON formatting + metadata extraction")
 
 
@@ -342,31 +366,13 @@ def test_html_metadata_extraction() -> None:
         '<meta property="article:published_time" content="2026-01-01T00:00:00Z">'
         "</head><body><p>正文</p></body></html>"
     )
-    metadata = fetch_plugin._extract_html_metadata(html)
+    metadata = _page(html)[1]
     assert metadata["title"] == "页面标题"
     assert metadata["description"] == "页面摘要"
     assert metadata["published_at"] == "2026-01-01T00:00:00Z"
+    metadata = _page('<meta property="og:title" content="甲"><meta name="og:title" content="乙"><p>正文</p>')[1]
+    assert metadata["title"] == "乙" and "note" not in metadata, metadata
     print("ok: HTML metadata extraction")
-
-
-def test_pdf_to_markdown_blocking_blank_pdf() -> None:
-    try:
-        from pypdf import PdfWriter
-    except ImportError:
-        print("skip: pypdf not installed")
-        return
-
-    buffer = BytesIO()
-    writer = PdfWriter()
-    writer.add_blank_page(width=72, height=72)
-    writer.write(buffer)
-    try:
-        fetch_plugin._pdf_to_markdown_blocking(buffer.getvalue())
-    except fetch_plugin.FetchUrlError as exc:
-        assert "未能从 PDF 提取到文本" in str(exc)
-    else:
-        raise AssertionError("空白 PDF 应触发可读错误")
-    print("ok: blank PDF local extraction error path")
 
 
 def test_plugin_importable() -> None:
@@ -442,87 +448,92 @@ def test_normalize_omits_none_for_toml_persist() -> None:
 
 def test_inbound_passthrough_acceptable_format() -> None:
     data = _make_image_bytes("png", (64, 64))
-    result = fetch_plugin._normalize_inbound_image_blocking(data, **_INBOUND)
-    assert result["converted"] is False
-    assert result["data"] == data
+    info, body = _child("inbound_image", data, **_INBOUND)
+    assert info["converted"] is False and body == b""  # 父进程用它手里的原字节
     print("ok: acceptable small image passes through untouched")
 
 
 def test_inbound_preprocess_oversized_dimension() -> None:
     # 体积与格式均可接受，但最长边超过 max_dimension → 预处理编码
     data = _make_image_bytes("png", (3000, 2000))
-    result = fetch_plugin._normalize_inbound_image_blocking(
-        data,
-        **{**_INBOUND, "max_dimension": 2048},
-    )
-    assert result["converted"] is True
-    assert result["format"] == "webp"
-    assert max(result["width"], result["height"]) <= 2048
+    info, _ = _child("inbound_image", data, **{**_INBOUND, "max_dimension": 2048})
+    assert info["converted"] is True and info["downscaled"] is True
+    assert info["format"] == "webp"
+    assert (info["width"], info["height"]) == (2048, 1365)
     print("ok: oversized dimension preprocessed and downscaled")
 
 
 def test_inbound_preprocess_oversized_acceptable_format() -> None:
     # 可接受格式但超过 max_image_size → 预处理编码
     data = _make_image_bytes("png", (1200, 1200), noisy=True)
-    result = fetch_plugin._normalize_inbound_image_blocking(
-        data,
-        **{**_INBOUND, "max_image_size": 200 * 1024},
-    )
-    assert result["converted"] is True
-    assert result["format"] == "webp"
-    assert len(result["data"]) < len(data)
+    info, body = _child("inbound_image", data, **{**_INBOUND, "max_image_size": 200 * 1024})
+    assert info["converted"] is True
+    assert info["format"] == "webp"
+    assert len(body) <= 200 * 1024
     print("ok: oversized acceptable format preprocessed to webp")
 
 
 def test_inbound_format_conversion() -> None:
     data = _make_image_bytes("bmp", (64, 64))
-    result = fetch_plugin._normalize_inbound_image_blocking(data, **_INBOUND)
-    assert result["converted"] is True
-    assert result["format"] == "webp"
-    with Image.open(BytesIO(result["data"])) as img:
-        assert img.format == "WEBP"
-    print("ok: unsupported format converted to webp")
+    for target in ("webp", "jpeg", "png", "gif"):
+        info, body = _child("inbound_image", data, **{**_INBOUND, "convert_format": target})
+        assert info["converted"] is True and info["format"] == target
+        with Image.open(BytesIO(body)) as img:
+            assert img.format == target.upper()
+    print("ok: unsupported format converted to every target format")
 
 
 def test_vlm_prepare_always_compresses() -> None:
     data = _make_image_bytes("png", (256, 256))
-    passthrough = fetch_plugin._normalize_inbound_image_blocking(data, **_INBOUND)
-    assert passthrough["converted"] is False
-
-    payload = fetch_plugin._prepare_vlm_image_blocking(data, min_dimension=64, **_VLM)
-    assert payload is not None
-    assert payload["format"] == "webp"
-    with Image.open(BytesIO(__import__("base64").b64decode(payload["base64"]))) as img:
+    info, body = _child("vlm_image", data, **{**_VLM, "min_dimension": 64})
+    assert info["format"] == "webp" and info["source"] == {"width": 256, "height": 256, "format": "png"}
+    with Image.open(BytesIO(body)) as img:
         assert img.format == "WEBP"
     print("ok: VLM prepare always compresses via vlm pipeline")
 
 
 def test_vlm_prepare_skips_small_icons() -> None:
     data = _make_image_bytes("png", (32, 32))
-    payload = fetch_plugin._prepare_vlm_image_blocking(data, min_dimension=128, **_VLM)
-    assert payload is None
+    info, body = _child("vlm_image", data, **{**_VLM, "min_dimension": 128})
+    assert body == b"" and info["source"]["width"] == 32
     print("ok: VLM prepare skips icons below min_dimension")
 
 
-def test_vlm_animated_keep_as_webp() -> None:
+def test_animations_are_kept() -> None:
     data = _make_animated_gif_bytes((64, 64), frames=4)
-    result = fetch_plugin._normalize_vlm_image_blocking(data, **_VLM)
-    assert result["converted"] is True
-    assert result["format"] == "webp"
-    assert result["animation_preserved"] is True
-    with Image.open(BytesIO(result["data"])) as img:
-        assert img.format == "WEBP"
-        assert getattr(img, "n_frames", 1) > 1
-    print("ok: VLM animated gif kept as animated webp")
+    to_webp = {**_INBOUND, "acceptable_formats": ["png"]}
+    for task, options in (("vlm_image", _VLM), ("inbound_image", to_webp)):
+        for target in ("webp", "gif"):
+            info, body = _child(task, data, **{**options, "convert_format": target})
+            with Image.open(BytesIO(body)) as img:
+                assert (img.format, img.n_frames) == (target.upper(), 4), (task, target, img.n_frames)
+    # 原样回传不重新编码，动图保持原样
+    info, body = _child("inbound_image", data, **_INBOUND)
+    assert info["converted"] is False and info["animation_preserved"] is True
+    print("ok: animated gif kept as animation")
 
 
-def test_vlm_animated_first_frame_policy() -> None:
-    data = _make_animated_gif_bytes((64, 64), frames=4)
-    result = fetch_plugin._normalize_vlm_image_blocking(data, **{**_VLM, "animated_policy": "first_frame"})
-    assert result["animation_preserved"] is False
-    with Image.open(BytesIO(result["data"])) as img:
-        assert getattr(img, "n_frames", 1) == 1
-    print("ok: VLM first_frame policy flattens animation")
+def test_animation_falls_back_to_first_frame() -> None:
+    gif = _make_animated_gif_bytes((64, 64), frames=4)
+    growing = _gif_with_growing_canvas((16, 16), (200, 200), 3)
+    pages = [Image.new("RGB", (8, 8)), Image.new("RGB", (64, 64))]
+    buffer = BytesIO()
+    pages[0].save(buffer, format="TIFF", save_all=True, append_images=pages[1:])
+    to_webp = {**_INBOUND, "acceptable_formats": ["png"]}
+    cases = {
+        "first_frame policy": ("vlm_image", gif, {**_VLM, "animated_policy": "first_frame"}, 64),
+        "too many frames": ("vlm_image", gif, {**_VLM, "max_animation_frames": 3}, 64),
+        "target cannot animate": ("vlm_image", gif, {**_VLM, "convert_format": "jpeg"}, 64),
+        "growing canvas, VLM": ("vlm_image", growing, _VLM, 16),
+        "growing canvas, inbound": ("inbound_image", growing, to_webp, 16),
+        "TIFF pages of two sizes": ("inbound_image", buffer.getvalue(), to_webp, 8),
+        "over the dimension limit": ("inbound_image", gif, {**to_webp, "max_dimension": 32}, 32),
+    }
+    for name, (task, data, options, width) in cases.items():
+        info, body = _child(task, data, **options)
+        with Image.open(BytesIO(body)) as img:
+            assert getattr(img, "n_frames", 1) == 1 and img.width == info["width"] == width, (name, info)
+    print("ok: animations that cannot be kept come back as their first frame")
 
 
 def test_alt_text_regex_and_sanitize() -> None:
@@ -574,14 +585,17 @@ def test_private_address_detection() -> None:
 
 def test_ssrf_guard() -> None:
     async def run() -> None:
-        try:
-            await fetch_plugin._resolve_public("127.0.0.1")
-        except fetch_plugin.FetchUrlError:
-            return
-        raise AssertionError("内网地址未被拦截")
+        # 后几个是同一批地址的数字写法，由系统的 getaddrinfo 认出（不查 DNS）
+        for host in ("127.0.0.1", "2130706433", "127.1", "0x7f000001", "0177.0.0.1", "0", "10.1", "192.168.257"):
+            try:
+                await fetch_plugin._resolve_public(host)
+            except fetch_plugin.FetchUrlError as exc:
+                assert "安全策略拦截" in str(exc), (host, exc)
+            else:
+                raise AssertionError(f"内网地址未被拦截：{host}")
 
     asyncio.run(run())
-    print("ok: SSRF guard blocks loopback")
+    print("ok: SSRF guard blocks loopback and private addresses in every numeric spelling")
 
 
 def test_cookie_matching() -> None:
@@ -599,13 +613,21 @@ def test_html_to_markdown() -> None:
     html = (
         "<html><head><style>body{}</style><script>evil()</script></head>"
         "<body><h1>标题</h1><p>正文 <a href='/rel'>链接</a></p>"
-        "<img src='/img/pic.png' alt='示意图'></body></html>"
+        "<img src='/img/pic.png' alt='示意图'>"
+        "<ol start='3'><li>a</li><li>b</li></ol>"
+        "<p>Open <a href='http://[your-server]:8080/'>your server</a></p><img src='https://[host]/a.png'>"
+        "<table><thead><tr><th>h</th></tr></thead><tbody><tr><td colspan='2'>v</td></tr></tbody></table>"
+        "</body></html>"
     )
-    markdown = fetch_plugin.FetchUrlPlugin._html_to_markdown_blocking(html, "https://example.com/base/")
+    markdown, metadata = _page(html)
+    assert "note" not in metadata
     assert "evil" not in markdown
     assert "https://example.com/rel" in markdown
     assert "https://example.com/img/pic.png" in markdown
     assert "# 标题" in markdown
+    # 拼不出来的地址（文档里的占位写法）原样保留，不影响整页
+    assert "[your server](http://[your-server]:8080/)" in markdown and "(https://[host]/a.png)" in markdown
+    assert "3. a" in markdown and "4. b" in markdown and "| h |\n| --- |" in markdown and "| v |" in markdown
     print("ok: markdownify fallback strips noise + resolves relative URLs")
 
 
@@ -675,7 +697,7 @@ def test_windowing_semantics() -> None:
     print("ok: windowing + on_exceed semantics (summarize/truncate/full/empty)")
 
 
-def test_api_image_describe_and_metadata_only() -> None:
+def test_api_image_describe_and_metadata_only(tmp_dir: Path) -> None:
     """API 默认图片路径：VLM 成功 → described；VLM 失败 → metadata_only；无 content_items。"""
 
     async def run() -> None:
@@ -683,7 +705,7 @@ def test_api_image_describe_and_metadata_only() -> None:
         instance.set_plugin_config(instance.build_default_config())
         instance._refresh_config()
         instance._alt_cache = fetch_plugin.AltTextCache(
-            Path("/tmp/fetch-url-api-alt-cache-test.json"),
+            tmp_dir / "alt-1.json",
             max_entries=8,
         )
         png = _make_image_bytes("PNG", (128, 128))
@@ -725,7 +747,7 @@ def test_api_image_describe_and_metadata_only() -> None:
         instance._describe_image_with_vlm = describe_fail  # type: ignore[method-assign]
         # 清空缓存，避免命中上一次描述
         instance._alt_cache = fetch_plugin.AltTextCache(
-            Path("/tmp/fetch-url-api-alt-cache-test-2.json"),
+            tmp_dir / "alt-2.json",
             max_entries=8,
         )
         meta_only = await instance._build_image_describe_result(
@@ -751,13 +773,13 @@ def test_api_image_describe_and_metadata_only() -> None:
     print("ok: API image describe / metadata_only / bytes paths")
 
 
-def test_fetch_url_impl_respects_return_image_flag() -> None:
+def test_fetch_url_impl_respects_return_image_flag(tmp_dir: Path) -> None:
     async def run() -> None:
         instance = fetch_plugin.create_plugin()
         instance.set_plugin_config(instance.build_default_config())
         instance._refresh_config()
         instance._fetch_cache_enabled = False
-        instance._alt_cache = fetch_plugin.AltTextCache(Path("/tmp/fetch-url-api-alt-cache-3.json"), 8)
+        instance._alt_cache = fetch_plugin.AltTextCache(tmp_dir / "alt-3.json", 8)
         png = _make_image_bytes("PNG", (96, 96))
         probe = {
             "kind": "image",
@@ -920,6 +942,19 @@ def _patched(name: str, value: object):
             setattr(fetch_plugin, name, old)
 
 
+@contextlib.contextmanager
+def _environment(name: str, value: str):
+    old = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if old is None:
+            del os.environ[name]
+        else:
+            os.environ[name] = old
+
+
 @contextlib.asynccontextmanager
 async def _fake_net(names: dict, public: tuple[str, ...] = (_PUBLIC,)):
     """names：域名 → 地址列表，或每次查询调用一次的函数。public 里的回环地址视为公网。
@@ -1044,8 +1079,8 @@ def test_ssrf_idna_name_checked_is_name_connected() -> None:
 
 
 def test_ssrf_dns_answer_changes_between_lookups() -> None:
-    """DNS 重绑定：前两次回答公网地址，之后回答内网地址。"""
-    answers = iter([[_PUBLIC], [_PUBLIC]])
+    """DNS 重绑定：第一次回答公网地址，之后回答内网地址。再解析一次就会连到内网。"""
+    answers = iter([[_PUBLIC]])
     names = {"rebind.test": lambda: next(answers, [_INTERNAL])}
     result, inner_hits, outer_hits = asyncio.run(_leak_attempt(names, "rebind.test"))
     assert not inner_hits, "请求到达了内网服务器"
@@ -1151,27 +1186,19 @@ def test_tls_certificate_checked_against_name() -> None:
             return 200, {"Content-Type": "text/plain"}, b"over tls"
 
         server, port, hits = await _serve(respond, ssl_context=server_context)
-        with authority.cert_pem.tempfile() as ca_path:
-            old = os.environ.get("SSL_CERT_FILE")
-            os.environ["SSL_CERT_FILE"] = ca_path
-            try:
-                async with _fake_net({"public.test": [_PUBLIC], "other.test": [_PUBLIC]}):
-                    good = await _fetch(_direct_plugin(), f"https://public.test:{port}/")
-                    assert good["success"] and "over tls" in good["content"], good["content"]
-                    assert sni == ["public.test"], sni
-                    assert hits[0][1]["host"] == f"public.test:{port}"
+        with authority.cert_pem.tempfile() as ca_path, _environment("SSL_CERT_FILE", ca_path):
+            async with _fake_net({"public.test": [_PUBLIC], "other.test": [_PUBLIC]}):
+                good = await _fetch(_direct_plugin(), f"https://public.test:{port}/")
+                assert good["success"] and "over tls" in good["content"], good["content"]
+                assert sni == ["public.test"], sni
+                assert hits[0][1]["host"] == f"public.test:{port}"
 
-                    wrong = await _fetch(_direct_plugin(), f"https://other.test:{port}/")
-                    assert not wrong["success"] and "CERTIFICATE_VERIFY_FAILED" in wrong["content"], wrong["content"]
+                wrong = await _fetch(_direct_plugin(), f"https://other.test:{port}/")
+                assert not wrong["success"] and "CERTIFICATE_VERIFY_FAILED" in wrong["content"], wrong["content"]
 
-                    hopped = await _fetch(_direct_plugin(), f"https://public.test:{port}/hop")
-                    assert not hopped["success"] and "CERTIFICATE_VERIFY_FAILED" in hopped["content"], hopped["content"]
-            finally:
-                if old is None:
-                    os.environ.pop("SSL_CERT_FILE", None)
-                else:
-                    os.environ["SSL_CERT_FILE"] = old
-                server.close()
+                hopped = await _fetch(_direct_plugin(), f"https://public.test:{port}/hop")
+                assert not hopped["success"] and "CERTIFICATE_VERIFY_FAILED" in hopped["content"], hopped["content"]
+        server.close()
 
     asyncio.run(run())
     print("ok: TLS SNI, Host and certificate check use the name, not the pinned IP")
@@ -1313,7 +1340,7 @@ async def _drip(writer) -> None:
 
 
 def test_fallback_fetch_shares_the_deadline() -> None:
-    """jina 失败后的本地抓取与探测共用同一个总时限。"""
+    """jina 失败后的本地抓取与探测共用同一个总时限：探测用掉 0.4 s，只剩 0.6 s。"""
 
     async def run() -> None:
         seen: list[str] = []
@@ -1321,7 +1348,8 @@ def test_fallback_fetch_shares_the_deadline() -> None:
         async def on_client(reader, writer):
             head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1")
             seen.append(head.split(" ")[1])
-            if len(seen) == 1:  # 探测：立即给出类型，交给 jina
+            if len(seen) == 1:  # 探测：慢慢给出类型，交给 jina
+                await asyncio.sleep(0.4)
                 writer.write(
                     b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 20\r\n\r\n" + b"y" * 20
                 )
@@ -1336,14 +1364,27 @@ def test_fallback_fetch_shares_the_deadline() -> None:
         instance = _direct_plugin()
         instance._jina_enabled = True
         instance._timeout = 0.5
+        deadlines: list[float] = []
+        download = instance._download_body
+
+        async def recorded(client, url, *, deadline, **kwargs):
+            deadlines.append(deadline)
+            return await download(client, url, deadline=deadline, **kwargs)
+
+        instance._download_body = recorded  # type: ignore[method-assign]
         with _patched("JINA_READER_BASE", f"http://jina.test:{jina_port}/"):
             async with _fake_net({"drip.test": [_PUBLIC], "jina.test": [_PUBLIC]}):
                 result = await asyncio.wait_for(_fetch(instance, f"http://drip.test:{port}/"), 6)
         server.close()
         jina.close()
         assert len(seen) == 2 and not result["success"] and "超时" in result["content"], (seen, result["content"])
+        assert len(deadlines) == 1 and deadlines[0] <= 0.6, deadlines
 
     asyncio.run(run())
+    instance = _direct_plugin()
+    for timeout, deadline in ((15.0, 30.0), (100.0, 45.0)):  # 单次超时的 2 倍，最多 45 s
+        instance._timeout = timeout
+        assert instance._direct_deadline() == deadline
     print("ok: the local fallback fetch is under the same total deadline")
 
 
@@ -1354,8 +1395,16 @@ def test_page_images_go_through_guard_and_deadline(tmp_dir: Path) -> None:
         inner, port, inner_hits = await _serve(_text("INTERNAL-SECRET"), host=_INTERNAL)
 
         async def on_client(reader, writer):
-            await reader.readuntil(b"\r\n\r\n")
-            await _drip(writer)
+            head = await reader.readuntil(b"\r\n\r\n")
+            if head.startswith(b"HEAD"):  # 响应头一直发不完
+                writer.write(b"HTTP/1.1 200 OK\r\nX-Slow: ")
+                with contextlib.suppress(ConnectionError):
+                    while not writer.is_closing():
+                        writer.write(b"x")
+                        await writer.drain()
+                        await asyncio.sleep(0.2)
+            else:
+                await _drip(writer)
 
         drip = await asyncio.start_server(on_client, _PUBLIC, port)
         instance = _direct_plugin()
@@ -1380,39 +1429,54 @@ def test_page_images_go_through_guard_and_deadline(tmp_dir: Path) -> None:
             f"![e](http://drip.test:{port}/e.png) ![f](http://drip.test:{port}/f.png)"
         )
         async with _fake_net(names):
-            (body, described), _, elapsed = await _loop_gap(
-                asyncio.wait_for(instance._apply_vlm_alt_text(markdown, "http://drip.test/"), 10)
+            started = time.monotonic()
+            body, described = await asyncio.wait_for(
+                instance._apply_vlm_alt_text(markdown, "http://drip.test/"), 10
             )
+            elapsed = time.monotonic() - started
         inner.close()
         drip.close()
         assert not inner_hits, inner_hits
         assert described == 0 and body == markdown
-        assert elapsed < 6, elapsed
+        # 排序 1 s，全部下载共用 1 s；每张各算 1 s 的话是 4 s 以上
+        assert elapsed < 3.5, elapsed
         print(f"ok: page images are guarded and cut off after {elapsed:.1f}s")
 
     asyncio.run(run())
 
 
-async def _loop_gap(coro) -> tuple[object, float, float]:
-    """运行 coro，同时另一个协程每 10 ms 打点；返回 (结果, 最大打点间隔, 总耗时)。"""
+def _memory_mb(field: str) -> float:
+    status = Path("/proc/self/status").read_text()
+    return int(status.split(field + ":")[1].split()[0]) / 1024
+
+
+async def _watched(coro) -> SimpleNamespace:
+    """运行 coro，同时另一个协程每 10 ms 打点。
+
+    stall：两次打点之间本线程用掉的最多 CPU 秒数，也就是本进程自己把事件循环卡住的时间（机器忙不算）；
+    grown：本进程内存峰值比开始时多出的 MB。
+    """
     worst = [0.0]
 
     async def beat() -> None:
-        last = time.monotonic()
+        last = time.thread_time()
         while True:
             await asyncio.sleep(0.01)
-            now = time.monotonic()
+            now = time.thread_time()
             worst[0] = max(worst[0], now - last)
             last = now
 
     task = asyncio.create_task(beat())
     await asyncio.sleep(0.05)
+    Path("/proc/self/clear_refs").write_text("5")  # 峰值从现在重新算
+    before = _memory_mb("VmRSS")
     started = time.monotonic()
     result = await coro
     elapsed = time.monotonic() - started
+    grown = _memory_mb("VmHWM") - before
     await asyncio.sleep(0.05)
     task.cancel()
-    return result, worst[0], elapsed
+    return SimpleNamespace(result=result, stall=worst[0], elapsed=elapsed, grown=grown)
 
 
 def test_hostile_markdown_line_is_not_quadratic() -> None:
@@ -1424,15 +1488,15 @@ def test_hostile_markdown_line_is_not_quadratic() -> None:
             return "摘要"
 
         instance._summarize = fake_summarize  # type: ignore[method-assign]
-        for unit in ("![", "![](", '![](a "', "!", "![!", "![](x!"):
+        for unit in ("![", "![](", '![](a "', "!", "![!", "![](x!", "![](" + " " * 39996):
             document = unit * (40000 // len(unit))
-            _, gap, elapsed = await _loop_gap(
+            watched = await _watched(
                 instance._build_text_result(
                     markdown=document, provider="jina", url="https://e.com", final_url="https://e.com",
                     start_char=0, end_char=-1, on_exceed="summarize", summary_focus="",
                 )
             )
-            assert elapsed < 1.0, f"{unit!r}: {elapsed:.2f}s"
+            assert watched.stall < 1.0, f"{unit!r}: {watched.stall:.2f}s"
 
     asyncio.run(run())
     # 正常写法照旧匹配
@@ -1482,83 +1546,15 @@ def test_big_html_page_does_not_block_loop() -> None:
         page = _article_html(1536 * 1024)
         server, port, _ = await _serve(_text(page, "text/html; charset=utf-8"))
         async with _fake_net({"big.test": [_PUBLIC]}):
-            result, gap, elapsed = await _loop_gap(_fetch(_direct_plugin(), f"http://big.test:{port}/"))
+            watched = await _watched(_fetch(_direct_plugin(), f"http://big.test:{port}/"))
         server.close()
+        result = watched.result
         assert result["success"] and "大页面" in result["content"], result["content"][:200]
-        assert gap < 1.0, f"事件循环被阻塞 {gap:.2f}s（总耗时 {elapsed:.2f}s）"
-        print(f"ok: 1.5 MB page converted off the loop ({elapsed:.1f}s, longest loop stall {gap:.2f}s)")
+        assert "note" not in result["metadata"], result["metadata"]
+        assert watched.stall < 0.5, f"事件循环被阻塞 {watched.stall:.2f}s"
+        print(f"ok: 1.5 MB page converted off the loop ({watched.elapsed:.1f}s, longest stall {watched.stall:.2f}s)")
 
     asyncio.run(run())
-
-
-def test_text_download_has_its_own_limit() -> None:
-    async def run() -> None:
-        from pypdf import PdfWriter
-
-        buffer = BytesIO()
-        writer = PdfWriter()
-        writer.add_blank_page(width=72, height=72)
-        writer.write(buffer)
-
-        def respond(path, headers):
-            if path == "/doc.pdf":
-                return 200, {"Content-Type": "application/pdf"}, buffer.getvalue()
-            if path == "/bomb":  # 整个解压结果在第一个数据块里到达
-                body = gzip.compress(b"a" * 50000)
-                return 200, {"Content-Type": "text/plain", "Content-Encoding": "gzip"}, body
-            return 200, {"Content-Type": "text/plain"}, b"a" * 50000
-
-        server, port, _ = await _serve(respond)
-        jina, jina_port, _ = await _serve(_text("j" * 50000))
-        names = {"big.test": [_PUBLIC], "jina.test": [_PUBLIC]}
-        with _patched("_MAX_TEXT_DOWNLOAD_SIZE", 200):
-            async with _fake_net(names):
-                for path in ("/plain", "/bomb"):
-                    out = await _fetch(_direct_plugin(), f"http://big.test:{port}{path}")
-                    assert not out["success"] and "超过下载大小上限" in out["content"], out["content"][:200]
-                # PDF 不受文本上限约束（仍用 fetch.max_download_size）
-                out = await _fetch(_direct_plugin(), f"http://big.test:{port}/doc.pdf")
-                assert "未能从 PDF 提取到文本" in out["content"], out["content"]
-                # jina 返回的正文同样受限，超过则回退本地抓取
-                instance = _direct_plugin()
-                instance._jina_enabled = True
-                with _patched("JINA_READER_BASE", f"http://jina.test:{jina_port}/"):
-                    out = await _fetch(instance, f"http://big.test:{port}/plain")
-                assert not out["success"] and "页面超过下载大小上限" in out["content"], out["content"][:200]
-        server.close()
-        jina.close()
-
-    asyncio.run(run())
-    print("ok: text downloads have their own size limit")
-
-
-def test_pathological_html_converts_in_bounded_time() -> None:
-    convert = fetch_plugin.FetchUrlPlugin._html_to_markdown_blocking
-    normal = convert(
-        "<ol start='3'><li>a</li><li>b</li></ol>"
-        "<table><thead><tr><th>h</th></tr></thead><tbody><tr><td colspan='2'>v</td></tr></tbody></table>",
-        "http://x/",
-    )
-    assert "3. a" in normal and "4. b" in normal and "| h |\n| --- |" in normal and "| v |" in normal, normal
-
-    pages = {
-        "ordered list": ("<ol>" + "<li>x</li>" * 10000 + "</ol>", 10000),
-        "rows in thead": ("<table><thead>" + "<tr><td>x</td></tr>" * 4000 + "</thead></table>", 4000),
-        "many tbodies": ("<table>" + "<tbody><tr><td>x</td></tr></tbody>" * 4000 + "</table>", 4000),
-        "nested quotes": ("<blockquote>" * 150 + "<p>x</p>" * 20000, 20000),
-        "too deep to recurse": ("<div>" * 3000 + "x", 1),
-    }
-    with _patched("_MARKDOWNIFY_DEADLINE_S", 1.0):
-        for name, (page, count) in pages.items():
-            started = time.monotonic()
-            out = convert(page, "http://x/")
-            elapsed = time.monotonic() - started
-            assert out.count("x") == count, (name, out.count("x"))
-            assert elapsed < 5, f"{name}: {elapsed:.1f}s"
-
-    out = convert("<table><tr>" + "<td colspan=1000>x</td>" * 10000 + "</tr></table>", "http://x/")
-    assert out.count("x") == 10000 and len(out) < 1_000_000, len(out)
-    print("ok: pathological HTML converts in bounded time and keeps its text")
 
 
 def test_fetch_cache_byte_limit() -> None:
@@ -1596,56 +1592,6 @@ def _gif_with_growing_canvas(first: tuple[int, int], later: tuple[int, int], cou
 
     head, frame = split(first)
     return head + frame + split(later)[1] * count + b";"
-
-
-def test_growing_gif_canvas_is_counted() -> None:
-    gif = _gif_with_growing_canvas((16, 16), (200, 200), 3)
-    with Image.open(BytesIO(gif)) as image:
-        assert image.size == (16, 16) and image.n_frames == 4 and image.size == (16, 16)
-        image.seek(1)
-        assert image.size == (200, 200)
-    with _patched("_MAX_DECODE_PIXELS", 64 * 64 * 3):  # 按首帧算 4 帧只有 1024 像素
-        out = fetch_plugin._normalize_vlm_image_blocking(gif, **_VLM)
-        assert out["animation_preserved"] is False and out["width"] == 16, (out["animation_preserved"], out["width"])
-        out = fetch_plugin._normalize_inbound_image_blocking(gif, **{**_INBOUND, "acceptable_formats": {"png"}})
-        assert out["animation_preserved"] is False and out["width"] == 16, (out["animation_preserved"], out["width"])
-    print("ok: frames that enlarge the GIF canvas count against the pixel budget")
-
-
-def test_image_pixel_budget() -> None:
-    gif = _make_animated_gif_bytes((64, 64), frames=4)
-    to_webp = {**_INBOUND, "acceptable_formats": {"png"}}
-    with _patched("_MAX_DECODE_PIXELS", 64 * 64 * 3):
-        out = fetch_plugin._normalize_inbound_image_blocking(gif, **to_webp)
-        assert out["animation_preserved"] is False and out["width"] == 64, out["animation_preserved"]
-        with Image.open(BytesIO(out["data"])) as image:
-            assert getattr(image, "n_frames", 1) == 1
-        out = fetch_plugin._normalize_vlm_image_blocking(gif, **_VLM)
-        assert out["animation_preserved"] is False
-        # 原样回传不解码其余帧，动图保持原样
-        out = fetch_plugin._normalize_inbound_image_blocking(gif, **_INBOUND)
-        assert out["data"] == gif and out["animation_preserved"] is True
-
-        big = _make_image_bytes("png", (200, 200))
-        try:
-            fetch_plugin._normalize_inbound_image_blocking(big, **_INBOUND)
-        except fetch_plugin.FetchUrlError as exc:
-            assert "像素" in str(exc)
-        else:
-            raise AssertionError("超过像素预算的单帧图应被拒绝")
-        assert fetch_plugin._prepare_vlm_image_blocking(big, min_dimension=1, **_VLM) is None
-
-        # 多页 TIFF 各页尺寸不同：按逐页总和计算
-        pages = [Image.new("RGB", (8, 8)), Image.new("RGB", (64, 64)), Image.new("RGB", (64, 64)),
-                 Image.new("RGB", (64, 64))]
-        buffer = BytesIO()
-        pages[0].save(buffer, format="TIFF", save_all=True, append_images=pages[1:])
-        out = fetch_plugin._normalize_inbound_image_blocking(buffer.getvalue(), **_INBOUND)
-        assert out["animation_preserved"] is False and out["width"] == 8
-
-    out = fetch_plugin._normalize_inbound_image_blocking(gif, **to_webp)
-    assert out["animation_preserved"] is True
-    print("ok: images are judged by width x height x frames before decoding")
 
 
 def test_truncation_keeps_metadata_lines() -> None:
@@ -1705,6 +1651,9 @@ def test_charset_from_page_when_header_has_none() -> None:
                 "text/html",
                 '<meta http-equiv="Content-Type" content="text/html; charset=gb2312"><p>朱镕基</p>'.encode("gbk"),
             ),
+            # 声明是按 ASCII 读到的，页面不可能是 UTF-16
+            "/utf16": ("text/html", '<meta charset="utf-16"><p>中文内容</p>'.encode("utf-8")),
+            "/late": ("text/html", b"<!--" + b"x" * 3000 + '--><meta charset="gbk"><p>中文内容</p>'.encode("gbk")),
             "/bad": ("text/html", '<meta charset="no-such-codec"><p>中文内容</p>'.encode("utf-8")),
             "/badheader": ("text/html; charset=no-such-codec", "<p>中文内容</p>".encode("utf-8")),
             "/header": ("text/html; charset=utf-8", '<meta charset="gbk"><p>中文内容</p>'.encode("utf-8")),
@@ -1728,77 +1677,564 @@ def test_charset_from_page_when_header_has_none() -> None:
     print("ok: charset comes from the page when the header has none")
 
 
-def main() -> None:
-    import tempfile
+def test_failed_direct_fetch_is_not_remembered() -> None:
+    """FA3：直接抓取失败、由 jina 顶上的结果不缓存；图片下载超时照实说，不变成 jina 的文字。"""
 
-    test_get_components_planner_visibility()
-    test_api_fetch_url_component_registered()
-    test_lrs_procedure_provider_apis_registered()
-    test_fetch_url_entries_wire_image_defaults()
-    test_api_image_describe_and_metadata_only()
-    test_fetch_url_impl_respects_return_image_flag()
-    test_resolve_llm_route_prefers_task_names()
-    test_resolve_llm_route_uses_model_name_when_not_a_task()
-    test_resolve_llm_route_listing_unavailable_falls_back_to_task()
-    test_llm_generate_uses_task_name_not_model()
-    test_llm_generate_uses_model_name_for_concrete_model()
-    test_llm_generate_listing_failure_keeps_task_name()
-    test_plugin_importable()
-    test_normalize_omits_none_for_toml_persist()
-    test_webui_blank_optional_scalars_normalize()
-    test_resolve_effective_defaults()
-    test_fetch_result_cache_ttl()
-    test_json_format_and_metadata()
-    test_html_metadata_extraction()
-    test_pdf_to_markdown_blocking_blank_pdf()
-    test_config_migration_from_1_2_0()
-    test_config_migration_alt_text_image_renames()
-    test_config_migration_max_images_default_off()
-    test_inbound_passthrough_acceptable_format()
-    test_inbound_preprocess_oversized_dimension()
-    test_inbound_preprocess_oversized_acceptable_format()
-    test_inbound_format_conversion()
-    test_vlm_prepare_always_compresses()
-    test_vlm_prepare_skips_small_icons()
-    test_vlm_animated_keep_as_webp()
-    test_vlm_animated_first_frame_policy()
-    test_alt_text_regex_and_sanitize()
-    with tempfile.TemporaryDirectory(dir=str(PLUGIN_DIR)) as tmp:
-        test_alt_text_cache_persistence(Path(tmp))
-    with tempfile.TemporaryDirectory() as tmp:
-        test_shipped_config_template_copied_only_when_missing(Path(tmp))
-    test_private_address_detection()
-    test_ssrf_guard()
-    test_cookie_matching()
-    test_html_to_markdown()
-    test_windowing_semantics()
-    test_ssrf_idna_name_checked_is_name_connected()
-    test_ssrf_dns_answer_changes_between_lookups()
-    test_ssrf_carrier_grade_nat_refused()
-    test_ssrf_any_private_answer_refused()
-    test_ssrf_redirect_to_internal_refused()
-    test_ssrf_ipv6_forms()
-    test_tls_certificate_checked_against_name()
-    test_public_fetch_through_guard()
-    test_ipv4_tried_before_ipv6()
-    test_cached_private_page_not_served_after_guard_turned_on()
-    test_slow_drip_hits_total_deadline()
-    test_fallback_fetch_shares_the_deadline()
-    with tempfile.TemporaryDirectory() as tmp:
-        test_page_images_go_through_guard_and_deadline(Path(tmp))
-    test_hostile_markdown_line_is_not_quadratic()
-    test_window_cut_before_search()
-    test_big_html_page_does_not_block_loop()
-    test_text_download_has_its_own_limit()
-    test_pathological_html_converts_in_bounded_time()
-    test_fetch_cache_byte_limit()
-    test_growing_gif_canvas_is_counted()
-    test_image_pixel_budget()
-    test_truncation_keeps_metadata_lines()
-    test_jina_tried_when_direct_probe_fails()
-    test_charset_from_page_when_header_has_none()
-    print("\n全部冒烟测试通过")
+    async def run() -> None:
+        async def on_client(reader, writer):
+            path = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split(" ")[1]
+            if path == "/ok":
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\n\r\nok")
+                await writer.drain()
+                writer.close()
+                return
+            kind = b"image/png" if path == "/pic" else b"text/html"
+            if path == "/pic":
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: 1000000\r\n\r\n" % kind)
+            with contextlib.suppress(ConnectionError):
+                while not writer.is_closing():
+                    if path == "/pic":
+                        writer.write(b"x" * 16)
+                    await writer.drain()
+                    await asyncio.sleep(0.1)
+
+        server = await asyncio.start_server(on_client, _PUBLIC, 0)
+        port = server.sockets[0].getsockname()[1]
+        jina, jina_port, jina_hits = await _serve(_text("经 jina"))
+        with _patched("JINA_READER_BASE", f"http://jina.test:{jina_port}/"):
+            async with _fake_net({"slow.test": [_PUBLIC], "jina.test": [_PUBLIC]}):
+                instance = _direct_plugin()
+                instance._jina_enabled = True
+                instance._timeout = 0.5
+                instance._fetch_cache = fetch_plugin.FetchResultCache(8, 600)
+                for attempt in (1, 2):  # 超时后由 jina 顶上，两次都真的去抓
+                    out = await _fetch(instance, f"http://slow.test:{port}/page")
+                    assert out["success"] and out["provider"] == "jina" and not out["cached"], out["content"]
+                    assert len(jina_hits) == attempt
+                out = await _fetch(instance, f"http://slow.test:{port}/pic")
+                assert not out["success"] and "图片下载超时" in out["content"], out["content"]
+                assert len(jina_hits) == 2, "图片不该交给 jina"
+                for cached in (False, True):  # 正常的 jina 结果照旧缓存
+                    out = await _fetch(instance, f"http://slow.test:{port}/ok")
+                    assert out["success"] and out["cached"] is cached, out["content"]
+        server.close()
+        jina.close()
+
+    asyncio.run(run())
+    print("ok: a result only jina could deliver is not cached, a slow picture says so")
+
+
+def test_jina_has_a_total_deadline() -> None:
+    """FO7：jina 每 0.2 s 给一个字节，每次读都不超时，到 jina.timeout 仍改用本地抓取。"""
+
+    async def run() -> None:
+        async def on_client(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            await _drip(writer)
+
+        jina = await asyncio.start_server(on_client, _PUBLIC, 0)
+        server, port, _ = await _serve(_text("<h1>本地</h1>", "text/html"))
+        instance = _direct_plugin()
+        instance._jina_enabled = True
+        instance._jina_timeout = 1.0
+        with _patched("JINA_READER_BASE", f"http://jina.test:{jina.sockets[0].getsockname()[1]}/"):
+            async with _fake_net({"page.test": [_PUBLIC], "jina.test": [_PUBLIC]}):
+                out = await asyncio.wait_for(_fetch(instance, f"http://page.test:{port}/"), 10)
+        jina.close()
+        server.close()
+        assert out["success"] and out["provider"] == "markdownify" and "# 本地" in out["content"], out["content"]
+
+    asyncio.run(run())
+    print("ok: jina is under a total deadline")
+
+
+def test_backslash_reads_as_slash() -> None:
+    """FC2：http://evil.test\\@victim.test/ 的主机是 evil.test（浏览器的读法），victim.test 的 Cookie 不随它发出。"""
+
+    async def run() -> None:
+        server, port, _ = await _serve(_text("page"))
+        jina, jina_port, hits = await _serve(_text("经 jina"))
+        with _patched("JINA_READER_BASE", f"http://jina.test:{jina_port}/"):
+            async with _fake_net({"evil.test": [_PUBLIC], "victim.test": [_PUBLIC], "jina.test": [_PUBLIC]}):
+                instance = _direct_plugin()
+                instance._jina_enabled = True
+                instance._domain_cookies = {"victim.test": "session=1"}
+                out = await _fetch(instance, f"http://evil.test:{port}\\@victim.test:{port}/a\\b?q=c\\d")
+                assert out["success"], out["content"]
+                path, headers = hits[-1]
+                assert path == f"/http://evil.test:{port}/@victim.test:{port}/a/b?q=c\\d", path
+                assert "x-set-cookie" not in headers, headers
+                await _fetch(instance, f"http://victim.test:{port}/")
+                assert hits[-1][1]["x-set-cookie"] == "session=1"
+        server.close()
+        jina.close()
+
+    asyncio.run(run())
+    print("ok: a backslash in the address cannot move a cookie to another host")
+
+
+def test_https_through_a_proxy() -> None:
+    """https 经代理走 CONNECT：发出前按本机解析检查，证书按域名校验。"""
+    try:
+        import trustme
+    except ImportError:
+        print("skip: trustme not installed")
+        return
+
+    async def run() -> None:
+        authority = trustme.CA()
+        server_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        authority.issue_cert("public.test").configure_cert(server_context)
+        server, port, _ = await _serve(_text("over tls"), ssl_context=server_context)
+        asked: list[str] = []
+
+        async def on_proxy_client(reader, writer):
+            line = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")[0]
+            asked.append(line)
+            inner_reader, inner_writer = await asyncio.open_connection(_PUBLIC, port)
+            writer.write(b"HTTP/1.1 200 OK\r\n\r\n")
+
+            async def pump(source, target):
+                with contextlib.suppress(ConnectionError):
+                    while data := await source.read(65536):
+                        target.write(data)
+                        await target.drain()
+                target.close()
+
+            await asyncio.gather(pump(reader, inner_writer), pump(inner_reader, writer))
+
+        proxy = await asyncio.start_server(on_proxy_client, _INTERNAL, 0)
+        instance = _direct_plugin()
+        instance._proxy = f"http://{_INTERNAL}:{proxy.sockets[0].getsockname()[1]}"
+        names = {"public.test": [_PUBLIC], "other.test": [_PUBLIC], "inside.test": [_INTERNAL]}
+        with authority.cert_pem.tempfile() as ca_path, _environment("SSL_CERT_FILE", ca_path):
+            async with _fake_net(names):
+                out = await _fetch(instance, "https://public.test/a")
+                assert out["success"] and "over tls" in out["content"], out["content"]
+                out = await _fetch(instance, "https://other.test/a")
+                assert not out["success"] and "CERTIFICATE_VERIFY_FAILED" in out["content"], out["content"]
+                out = await _fetch(instance, "https://inside.test/a")
+                assert not out["success"] and "安全策略拦截" in out["content"], out["content"]
+        assert asked == ["CONNECT public.test:443 HTTP/1.1", "CONNECT other.test:443 HTTP/1.1"], asked
+        server.close()
+        proxy.close()
+
+    asyncio.run(run())
+    print("ok: https through a proxy is checked before it is sent, by name")
+
+
+# --------------------------------------------------------------------------- #
+# 恶意内容：真实的本地服务器 + 真实的转换子进程
+# --------------------------------------------------------------------------- #
+
+
+def _pdf(pages: int, operators: int) -> bytes:
+    """一个页面对象在目录里列 pages 次的 PDF；每页的内容有 operators 个文字指令。"""
+    content = zlib.compress(b"BT /F1 12 Tf 10 10 Td " + b"(ab) Tj " * operators + b"ET", 9)
+    objects = [
+        b"<</Type/Catalog/Pages 2 0 R>>",
+        b"<</Type/Pages/Count %d/Kids[" % pages + b"3 0 R " * pages + b"]>>",
+        b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>",
+        b"<</Length %d/Filter/FlateDecode>>stream\n" % len(content) + content + b"\nendstream",
+        b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+    ]
+    out, offsets = b"%PDF-1.4\n", []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    table = b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    return out + (
+        b"xref\n0 6\n0000000000 65535 f \n" + table
+        + b"trailer<</Size 6/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF" % len(out)
+    )
+
+
+def _png(width: int, height: int, channels: int = 1) -> bytes:
+    """全黑的 8 位灰度（1）或 RGB（3）PNG，按行压缩。"""
+    packer = zlib.compressobj()
+    row = bytes(1 + width * channels)
+    packed = b"".join(packer.compress(row) for _ in range(height)) + packer.flush()
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 0 if channels == 1 else 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", packed) + chunk(b"IEND", b"")
+
+
+def _ico(png: bytes) -> bytes:
+    """目录里写着 16x16、里面装着 png 的图标：Pillow 在 Image.open 里就会解码它。"""
+    return struct.pack("<HHH", 0, 1, 1) + struct.pack("<BBBBHHII", 16, 16, 0, 0, 1, 32, len(png), 22) + png
+
+
+def _tiny_frames_gif(frames: int) -> bytes:
+    """1x1、内容交替的许多帧，每帧 23 字节。"""
+    frame = b"\x21\xf9\x04\0\x01\0\0\0\x2c" + struct.pack("<HHHH", 0, 0, 1, 1) + b"\0\x02\x02%s\x01\0"
+    head = b"GIF89a" + struct.pack("<HH", 1, 1) + b"\x80\0\0" + b"\0\0\0\xff\xff\xff"
+    return head + (frame % b"\x44" + frame % b"\x4c") * (frames // 2) + b";"
+
+
+def _tiny_frames_tiff(frames: int) -> bytes:
+    """1x1 的许多帧，每帧只有一个 102 字节的目录。"""
+    size = 2 + 8 * 12 + 4
+    tags = ((256, 1), (257, 1), (258, 8), (259, 1), (262, 1), (273, 8), (278, 1), (279, 1))
+    entries = struct.pack("<H", 8) + b"".join(struct.pack("<HHII", tag, 4, 1, value) for tag, value in tags)
+    out = [b"II*\0" + struct.pack("<I", 12) + bytes(4)]
+    for index in range(1, frames + 1):
+        out.append(entries + struct.pack("<I", 12 + index * size if index < frames else 0))
+    return b"".join(out)
+
+
+# 测试用的小上限：软时限 1 s、内存 400 MB，每一种都在几秒内碰到
+_SMALL_LIMITS = {**fetch_plugin._CHILD_LIMITS, "soft_seconds": 1, "memory_bytes": 400 * 1024 * 1024}
+_PLAIN = "以下是纯文本"
+_TOO_LONG = "只保留了开头部分"
+
+
+def test_hostile_content_is_contained() -> None:
+    """审查里找到的每一种恶意内容抓一次：调用按时结束、给出有用的结果，事件循环照转，本进程内存不涨。"""
+    long_path = "/" + "u" * 60_000 + "/"
+    photo = _make_image_bytes("jpeg", (200, 150))
+    markers = photo[:2] + b"\xff\xfe\x00\x02" * (1 << 18) + photo[2:]
+    quadratic = 60_000
+    # 名字 → (类型, 正文, 元信息里的说明应包含, 正文应包含)
+    pages = {
+        "FO1 br then p": ("text/html", b"<title>t</title>text" + b"<br>" * quadratic + b"</p>" * quadratic, _PLAIN, "text"),
+        "FA1 links on a long address": ("text/html", b"<a href=x>link</a> " * 300, _TOO_LONG, "link"),
+        "FA2 ol start of 4000 digits": (
+            "text/html", b"<ol start=" + b"9" * 4000 + b"><li>" + b"line<br>" * 3000 + b"</li></ol>", _TOO_LONG, "line",
+        ),
+        "FN2 json at depth 300": (
+            "application/json", b"[" * 300 + b"0," * 20_000 + b"0" + b"]" * 300, _TOO_LONG, "```json",
+        ),
+        "FN4 colspan of 5000 digits": (
+            "text/html", b"<table><tr><td colspan=" + b"9" * 5000 + b">cell</td></tr></table>", _PLAIN, "cell",
+        ),
+        "colspan total": ("text/html", b"<table><tr>" + b"<td colspan=1000>x</td>" * 60_000, _PLAIN, "x\nx"),
+        "long list": ("text/html", b"<ol>" + b"<li>x</li>" * 30_000 + b"</ol>", _PLAIN, "x\nx"),
+        "rows in tbodies": ("text/html", b"<table>" + b"<tbody><tr><td>x</td></tr></tbody>" * 8000, _PLAIN, "x\nx"),
+        "too deep to recurse": ("text/html", b"<div>" * 3000 + b"deep", _PLAIN, "deep"),
+        "script in the plain text": (
+            "text/html", b"<script>evil()</script><style>evil{}</style>" + b"<div>" * 3000 + b"deep", _PLAIN, "deep",
+        ),
+        "FO5 pdf, one page 1000 times": ("application/pdf", _pdf(1000, 3000), "共 1000 页，只读到第", "## 第 1 页\n\nabab"),
+    }
+    # 名字 → (类型, 正文, 图片应有的宽高；None 表示应报告超出上限)
+    images = {
+        "FD1 16,000,000 x 1": ("image/png", _png(16_000_000, 1), (4096, 16)),
+        "FO3 jpeg full of empty markers": ("image/jpeg", markers, (200, 150)),
+        "FO3 icon holding 110 megapixels": ("image/x-icon", _ico(_png(11_000, 10_000, 3)), None),
+        "FO4 gif of 80,000 frames": ("image/gif", _tiny_frames_gif(80_000), (1, 1)),
+        "FN3 tiff of 100,000 frames": ("image/tiff", _tiny_frames_tiff(100_000), (1, 1)),
+    }
+    api_paths = [f"/{len(pages) + index}" for index in (1, 2)]  # 两张 FO3
+    bodies = {f"/{index}": case for index, case in enumerate([*pages.values(), *images.values()])}
+
+    def respond(path, headers):
+        if path == "/1":
+            return 302, {"Location": long_path + "1"}, b""
+        content_type, body = bodies["/1" if path.startswith(long_path) else path][:2]
+        return 200, {"Content-Type": content_type}, body
+
+    async def run() -> None:
+        server, port, _ = await _serve(respond)
+        instance = _direct_plugin()
+        instance._acceptable_formats = {"png", "jpeg"}  # 让 GIF 需要转码
+        async with _fake_net({"evil.test": [_PUBLIC]}):
+            watched = await _watched(
+                asyncio.gather(*(_fetch(instance, f"http://evil.test:{port}{path}") for path in bodies))
+            )
+            # 公开 API 的图片路径只要尺寸与格式，同样在子进程里读
+            described = await _watched(
+                asyncio.gather(*(instance.api_fetch_url(url=f"http://evil.test:{port}{path}") for path in api_paths))
+            )
+        server.close()
+        for result, expected in zip(described.result, ("格式 jpeg，尺寸 200x150", "图片转换超出上限"), strict=True):
+            assert result["processed"] == "metadata_only" and expected in result["content"], result["content"]
+        assert described.stall < 0.5 and described.grown < 100, described
+        results = iter(watched.result)
+        for name, (_, _, note, text) in pages.items():
+            result = next(results)
+            assert result["success"], (name, result["content"][:300])
+            assert note in result["metadata"].get("note", ""), (name, result["metadata"].get("note"))
+            assert note in result["content"] and text in result["content"], (name, result["content"][:300])
+            assert "evil()" not in result["content"] and "evil{}" not in result["content"], name
+            assert result["total_chars"] <= 4 * 1024 * 1024 and len(result["content"]) < 20_000, name
+        for name, (_, _, size) in images.items():
+            result = next(results)
+            if size is None:
+                assert not result["success"] and "图片转换超出上限" in result["content"], (name, result["content"][:300])
+                continue
+            assert result["success"], (name, result["content"][:300])
+            info = result["content_items"][0]["metadata"]
+            assert (info["width"], info["height"]) == size and not info["animation_preserved"], (name, info)
+        assert watched.stall < 0.5, f"事件循环被卡住 {watched.stall:.2f}s"
+        assert watched.grown < 100, f"插件进程多占 {watched.grown:.0f} MB"
+        assert watched.elapsed < fetch_plugin._CHILD_WALL_SECONDS, watched.elapsed
+        print(
+            f"ok: {len(bodies)} hostile pages, PDFs and pictures contained ({watched.elapsed:.1f}s, "
+            f"longest stall {watched.stall:.2f}s, +{watched.grown:.0f} MB)"
+        )
+
+    with _patched("_CHILD_LIMITS", _SMALL_LIMITS):
+        asyncio.run(run())
+
+
+def test_killed_child_is_an_error_and_not_cached() -> None:
+    """软时限没拦住时由内核或父进程的时限收场：明确报错、不进缓存、不留下子进程，下一个页面照常。"""
+    slow = b"<br>" * 100_000 + b"</p>" * 100_000
+
+    def respond(path, headers):
+        return 200, {"Content-Type": "text/html"}, slow if path == "/slow" else b"<h1>fine</h1>"
+
+    def children() -> str:
+        return Path(f"/proc/self/task/{os.getpid()}/children").read_text().strip()
+
+    async def run() -> None:
+        server, port, hits = await _serve(respond)
+        limits = {**fetch_plugin._CHILD_LIMITS, "soft_seconds": 1000}
+        cases = {
+            "cpu": ({**limits, "cpu_seconds": 1}, 45.0),
+            "wall": (limits, 1.0),
+            "memory before the fallback": ({**limits, "memory_bytes": 1}, 45.0),
+        }
+        async with _fake_net({"evil.test": [_PUBLIC]}):
+            for name, (child_limits, wall) in cases.items():
+                instance = _direct_plugin()
+                instance._fetch_cache = fetch_plugin.FetchResultCache(8, 600)
+                with _patched("_CHILD_LIMITS", child_limits), _patched("_CHILD_WALL_SECONDS", wall):
+                    result = await _fetch(instance, f"http://evil.test:{port}/slow")
+                assert not result["success"], (name, result["content"][:300])
+                assert "页面转换超出上限" in result["content"] or name.startswith("memory"), result["content"][:300]
+                assert not instance._fetch_cache._entries and not children(), (name, children())
+                assert (await _fetch(instance, f"http://evil.test:{port}/ok"))["success"], name
+
+            # 调用被取消（插件卸载、宿主放弃）：子进程一起结束
+            task = asyncio.create_task(_fetch(_direct_plugin(), f"http://evil.test:{port}/slow"))
+            while not children():
+                await asyncio.sleep(0.01)
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            assert not children(), children()
+
+            # 全插件同时最多两个，多的排队
+            instance = _direct_plugin()
+            most = 0
+            pending = {asyncio.create_task(_fetch(instance, f"http://evil.test:{port}/ok")) for _ in range(6)}
+            fetches = list(pending)
+            while pending:
+                _, pending = await asyncio.wait(pending, timeout=0.005)
+                most = max(most, len(children().split()))
+            assert all(task.result()["success"] for task in fetches) and most == 2, most
+        server.close()
+
+    asyncio.run(run())
+    print("ok: a killed child is one clear error, never cached, and leaves nothing behind")
+
+
+def test_child_that_cannot_start_or_talks_too_much(tmp_dir: Path) -> None:
+    child = tmp_dir / "convert_child.py"
+    instance = _direct_plugin()
+    instance._plugin_dir = tmp_dir
+
+    def convert() -> tuple:
+        return asyncio.run(instance._run_child("page", b"x" * 1_000_000))
+
+    os.environ["FETCH_TEST_SECRET"] = "s"
+    try:
+        cases = {
+            "print('ImportError: no bs4')": "没有就绪（ImportError: no bs4）",
+            "raise SystemExit(3)": "没有就绪（退出码 3）",
+            "import sys; print('ready', flush=True); sys.exit(1)": "页面转换超出上限",  # 不读输入就死掉
+            "print('ready', flush=True)\nwhile True: print('x' * 1000)": "页面转换超出上限",
+        }
+        for source, expected in cases.items():
+            child.write_text(source)
+            try:
+                convert()
+            except fetch_plugin.FetchUrlError as exc:
+                assert expected in str(exc), (source, exc)
+            else:
+                raise AssertionError(source)
+        child.write_text(
+            "import json, os, sys\nprint('ready', flush=True)\nsys.stdin.buffer.read()\nprint(json.dumps(dict(os.environ)))"
+        )
+        assert "FETCH_TEST_SECRET" not in convert()[0], "子进程不该拿到父进程的环境变量"
+    finally:
+        del os.environ["FETCH_TEST_SECRET"]
+    print("ok: a child that cannot start says why, one that floods the pipe is stopped")
+
+
+def test_plugin_process_does_not_load_the_parsers() -> None:
+    code = "import sys, plugin; print([m for m in ('bs4', 'markdownify', 'pypdf', 'PIL', 'convert_child') if m in sys.modules])"
+    out = subprocess.run(
+        [sys.executable, "-c", code], cwd=PLUGIN_DIR, env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+        capture_output=True, text=True, check=True,
+    ).stdout
+    assert out.strip() == "[]", out
+    print("ok: the plugin process imports no HTML, PDF or image library")
+
+
+def test_compressed_answers_are_bounded() -> None:
+    """FN1、FC1：套了两层的压缩、重定向的正文、一层压缩的大正文，都不在插件进程里膨胀。"""
+    packer = zlib.compressobj(9, zlib.DEFLATED, 31)
+    single = b"".join(packer.compress(bytes(1 << 20)) for _ in range(60)) + packer.flush()
+    encodings = {"/twice": "gzip, gzip", "/br": "br", "/zstd": "ZSTD", "/none": "none", "/utf8": "UTF-8"}
+    seen: list[str] = []
+
+    async def on_client(reader, writer):
+        with contextlib.suppress(ConnectionError, asyncio.IncompleteReadError):
+            head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1")
+            path = head.split(" ")[1]
+            seen.append(head.lower())
+            if path == "/hop":  # 重定向带着 60 MB 正文
+                writer.write(b"HTTP/1.1 302 X\r\nLocation: /ok\r\nContent-Length: %d\r\n\r\n" % (60 << 20))
+                block = bytes(1 << 16)
+                for _ in range(60 << 4):
+                    writer.write(block)
+                    await writer.drain()
+            else:
+                extra, body = "", b"<h1>fine</h1>"
+                if path == "/hop-twice":
+                    writer.write(b"HTTP/1.1 302 X\r\nLocation: /ok\r\nContent-Encoding: gzip, gzip\r\n")
+                    writer.write(b"Content-Length: %d\r\n\r\n" % len(twice) + twice)
+                elif path in encodings:
+                    extra = f"Content-Encoding: {encodings[path]}\r\n"
+                    body = twice if path == "/twice" else body
+                elif path == "/once":
+                    extra, body = "Content-Encoding: gzip\r\n", single
+                writer.write(f"HTTP/1.1 200 X\r\nContent-Type: text/html\r\n{extra}".encode())
+                writer.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+            await writer.drain()
+        writer.close()
+
+    twice = gzip.compress(single)
+
+    async def run() -> None:
+        server = await asyncio.start_server(on_client, _PUBLIC, 0)
+        port = server.sockets[0].getsockname()[1]
+        async with _fake_net({"zip.test": [_PUBLIC]}):
+            for allow_private in (False, True):  # 两种客户端都要有这个钩子
+                instance = _direct_plugin()
+                instance._allow_private_networks = allow_private
+                host = _PUBLIC if allow_private else "zip.test"
+                for path in ("/hop", "/hop-twice", *encodings, "/once"):
+                    watched = await _watched(_fetch(instance, f"http://{host}:{port}{path}"))
+                    content = watched.result["content"]
+                    if path in ("/twice", "/br", "/zstd"):
+                        assert not watched.result["success"] and "不接受的内容编码" in content, (path, content[:300])
+                    elif path == "/once":  # 60 KB 解出 60 MB：读到 4 MB 就停
+                        assert "正文超过 4194304 字节" in content, content[:300]
+                    else:
+                        assert watched.result["success"] and "# fine" in content, (path, content[:300])
+                    assert watched.grown < 40, f"{path}: +{watched.grown:.0f} MB"
+        server.close()
+        assert all("accept-encoding: gzip, deflate\r\n" in head for head in seen), seen[0]
+
+    asyncio.run(run())
+    print("ok: stacked encodings refused, redirect bodies dropped, one gzip layer bounded")
+
+
+def test_long_text_is_cut_with_a_note() -> None:
+    async def run() -> None:
+        page = "<h1>开头</h1>" + "<p>正文</p>" * 5000
+        server, port, _ = await _serve(
+            lambda path, headers: (200, {"Content-Type": "application/pdf" if path == "/pdf" else "text/html"}, page.encode())
+        )
+        jina, jina_port, _ = await _serve(_text("# jina 标题\n\n" + "j" * 50000))
+        names = {"big.test": [_PUBLIC], "jina.test": [_PUBLIC]}
+        with (
+            _patched("_MAX_TEXT_DOWNLOAD_SIZE", 2000),
+            _patched("JINA_READER_BASE", f"http://jina.test:{jina_port}/"),
+        ):
+            async with _fake_net(names):
+                out = await _fetch(_direct_plugin(), f"http://big.test:{port}/")
+                assert out["success"] and "# 开头\n\n正文" in out["content"], out["content"][:300]
+                assert "注意：正文超过 2000 字节，只下载了开头部分" in out["content"], out["content"][:300]
+
+                instance = _direct_plugin()
+                instance._jina_enabled = True
+                out = await _fetch(instance, f"http://big.test:{port}/")
+                assert out["provider"] == "jina" and out["metadata"]["title"] == "jina 标题", out["metadata"]
+                assert "正文超过 2000 字节" in out["metadata"]["note"] and out["total_chars"] < 2000
+
+                # PDF 不受文本上限约束，用 fetch.max_download_size；缺了后半截就没有用，所以超过是错误
+                out = await _fetch(_direct_plugin(), f"http://big.test:{port}/pdf")
+                assert "解析失败（Pdf" in out["content"], out["content"][:300]
+                instance = _direct_plugin()
+                instance._max_download_size = 1024
+                out = await _fetch(instance, f"http://big.test:{port}/pdf")
+                assert "PDF超过下载大小上限" in out["content"], out["content"][:300]
+        server.close()
+        jina.close()
+
+    asyncio.run(run())
+    print("ok: text over the limit is cut with a note")
+
+
+def test_page_fields_cannot_blow_up_the_reply() -> None:
+    """FO6：标题、摘要、日期、类型、地址与错误里的外来文字都有长度上限，正文与元信息一致。"""
+    long = "长" * 1_000_000
+    pages = {
+        "/title": ("text/html", f"<title>{long}</title><p>hi</p>"),
+        "/meta": (
+            "text/html",
+            f"<meta name=description content='{long}'><meta name=date content='{long[:300_000]}'><p>hi</p>",
+        ),
+        "/json": ("application/json", json.dumps({"title": long, "summary": {"a": long}}, ensure_ascii=False)),
+        "/type": ("text/html/" + "c" * 50_000, "<p>hi</p>"),
+    }
+
+    def respond(path, headers):
+        if path == "/hop":
+            return 302, {"Location": "/" + "u" * 60_000}, b""
+        content_type, body = pages.get(path, ("text/html", "<p>hi</p>"))
+        return 200, {"Content-Type": content_type}, body.encode()
+
+    async def bad_status(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/9 " + b"x" * 50_000 + b"\r\n\r\n")
+        await writer.drain()
+        writer.close()
+
+    async def run() -> None:
+        server, port, _ = await _serve(respond)
+        broken = await asyncio.start_server(bad_status, _PUBLIC, 0)
+        async with _fake_net({"long.test": [_PUBLIC]}):
+            for path in (*pages, "/hop"):
+                out = await _fetch(_direct_plugin(), f"http://long.test:{port}{path}")
+                assert out["success"], (path, out["content"][:300])
+                notice = out["content"].split("\n\n", 1)[0]
+                assert len(notice) < 5000 and len(str(out["metadata"])) < 2000, (path, len(notice), len(str(out["metadata"])))
+                if path == "/title":
+                    assert out["metadata"]["title"] == "长" * 300 + "…" and "标题：" + "长" * 300 + "…\n" in notice
+            out = await _fetch(_direct_plugin(), f"http://long.test:{broken.sockets[0].getsockname()[1]}/")
+            assert not out["success"] and len(out["content"]) < 2100, len(out["content"])
+        server.close()
+        broken.close()
+
+    asyncio.run(run())
+    print("ok: page fields, addresses and error texts are cut in the reply")
+
+
+def main() -> int:
+    failed: list[str] = []
+    for name, test in list(globals().items()):
+        if not name.startswith("test_"):
+            continue
+        try:
+            if inspect.signature(test).parameters:
+                with tempfile.TemporaryDirectory() as tmp:
+                    test(Path(tmp))
+            else:
+                test()
+        except Exception:
+            traceback.print_exc()
+            failed.append(name)
+    print(f"\n失败：{'、'.join(failed)}" if failed else "\n全部冒烟测试通过")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

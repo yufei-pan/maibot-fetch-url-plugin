@@ -94,7 +94,7 @@ _MAX_SUMMARIZE_INPUT_CHARS = 60000
 _CACHE_FLUSH_DELAY_SECONDS = 5.0
 
 # 网页 / 文本 / jina 正文的下载上限，超过只取开头（图片与 PDF 仍用 fetch.max_download_size）。
-# 解析 HTML 的耗时随体积增长：实测 4 MB 的文章约 8 s CPU，再大就赶不上下面的软时限
+# 解析 HTML 的耗时随体积增长，再大就赶不上下面的软时限
 _MAX_TEXT_DOWNLOAD_SIZE = 4 * 1024 * 1024
 
 # 一次直接抓取总时限的上限（秒）：默认工具超时 195 s 减去 jina 30 s 与 LLM 总结 120 s
@@ -103,14 +103,23 @@ _DIRECT_DEADLINE_CAP_S = 45.0
 # 抓取缓存的总字节上限：默认单次下载上限 64 MB，装得下两个这样的最大条目
 _FETCH_CACHE_MAX_BYTES = 128 * 1024 * 1024
 
-# 转换子进程（convert_child.py）的上限
+# 转换子进程（convert_child.py）的上限。实测（2026-12，CPython 3.13，32 核、负载约 200，含启动）：
+#   小网页 0.1 s CPU；文章 1 / 4 MB 用 1.2 / 7.3 s CPU、实际 2 / 13 s，地址空间 0.2 / 0.3 GB
+#   照片 1200 万 / 1.08 亿像素 0.6 / 3.2 s CPU，地址空间 0.1 / 0.9 GB
 _CHILD_LIMITS = {
+    # 最慢的普通内容的四倍；软时限拦不住的（单次很长的 C 调用）到这里由内核结束
     "cpu_seconds": 30,
+    # 装得下 1.08 亿像素的手机照片，还有余量
     "memory_bytes": 1536 * 1024 * 1024,
+    # 从子进程启动算起，到点改给次一等的结果：纯文本、已读完的 PDF 页、动图首帧。
+    # 默认工具超时 195 s 减去 jina 30 s、直接抓取 30 s、总结 120 s 剩下 15 s
     "soft_seconds": 15,
+    # 普通网页转出来不比原文长
     "text_chars": _MAX_TEXT_DOWNLOAD_SIZE,
 }
+# 从排队到拿到结果的总时限（秒）：软时限之后转纯文本实测最多再要 6 s，其余留给排队和更忙的机器
 _CHILD_WALL_SECONDS = 45.0
+# 全插件同时最多两个：一个慢页面不耽误下一次抓取，最坏一共占 3 GB
 _CHILD_SLOTS = 2
 _PIPE_CHUNK = 64 * 1024  # Linux 管道的默认容量
 
@@ -391,8 +400,23 @@ class _GuardedTransport(httpx.AsyncBaseTransport):
             await transport.aclose()
 
 
+class _SmallPieces(httpx.AsyncByteStream):
+    """把网络块切成 4 KB 再交给 httpx 解压：gzip 最多放大约 1000 倍，一次只会多出 4 MB（64 KB 一块时是 64 MB）。"""
+
+    def __init__(self, stream: httpx.AsyncByteStream) -> None:
+        self._stream = stream
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        async for chunk in self._stream:
+            for start in range(0, len(chunk), 4096):
+                yield chunk[start : start + 4096]
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+
 async def _check_response(response: httpx.Response) -> None:
-    """httpx 的响应钩子，重定向的每一跳都经过：读正文之前先挡掉会在内存里无限膨胀的两种。"""
+    """httpx 的响应钩子，重定向的每一跳都经过：不让正文还没轮到我们计数就在内存里膨胀。"""
     if response.has_redirect_location:
         # httpx 会把重定向的正文整个读进内存，不设上限；没有人看它，直接丢掉
         await response.stream.aclose()
@@ -406,6 +430,8 @@ async def _check_response(response: httpx.Response) -> None:
         raise httpx.DecodingError(
             f"不接受的内容编码：{_clip(', '.join(codings), _MAX_FIELD_CHARS)}", request=response.request
         )
+    if codings:
+        response.stream = _SmallPieces(response.stream)
 
 
 async def _read_up_to(chunks: AsyncIterator[bytes], limit: int, head: bytes = b"") -> tuple[bytes, bool]:
@@ -415,7 +441,7 @@ async def _read_up_to(chunks: AsyncIterator[bytes], limit: int, head: bytes = b"
     if not more:
         async for chunk in chunks:
             room = limit - len(buffer)
-            buffer += memoryview(chunk)[:room]  # 一个 64 KB 的网络块能解压出 64 MB，只拷贝要的部分
+            buffer += memoryview(chunk)[:room]
             if len(chunk) > room:
                 more = True
                 break
@@ -2015,12 +2041,11 @@ class FetchUrlPlugin(MaiBotPlugin):
                 content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
 
                 iterator = response.aiter_bytes()
-                header_bytes = bytearray()
+                first_chunk = b""
                 async for chunk in iterator:
-                    header_bytes.extend(chunk)
-                    if len(header_bytes) >= _SNIFF_MIN_BYTES:
+                    first_chunk += chunk
+                    if len(first_chunk) >= _SNIFF_MIN_BYTES:
                         break
-                first_chunk = bytes(header_bytes)
 
                 sniffed_mime = _sniff_image_mime(first_chunk)
                 is_image = content_type.startswith("image/") or (
