@@ -636,7 +636,8 @@ def test_broken_later_frame_does_not_fail_the_picture() -> None:
 def test_camera_rotation_survives_reencoding() -> None:
     """R1-9：重新编码后 EXIF 没了，像素要先按相机方向转正（6 = 顺时针 90 度）。
 
-    H2-1：EXIF 里有 Pillow 写不回去的标签（ResolutionUnit 记成了文字）的照片也照样转正，不能整张失败。
+    H2-1：EXIF 里有 Pillow 写不回去的标签（ResolutionUnit 记成了文字）的照片也照样转正，不能整张失败；
+    整段坏掉的 EXIF 读不出方向，按原样编码。
     """
     entries = struct.pack("<HHIHH", 0x0112, 3, 1, 6, 0) + struct.pack("<HHI4s", 0x0128, 2, 4, b"abc\0")
     odd = BytesIO()
@@ -653,6 +654,10 @@ def test_camera_rotation_survives_reencoding() -> None:
                 rgb = img.convert("RGB")
             top_right, top_left = rgb.getpixel((size[0] - 5, 5)), rgb.getpixel((5, 5))
             assert top_right[1] > 150 and top_left[0] > 150, (name, task, top_right, top_left)
+    broken = BytesIO()
+    _two_colour().save(broken, format="PNG", exif=b"Exif\0\0not a TIFF header")
+    with Image.open(BytesIO(_child("vlm_image", broken.getvalue(), **_VLM)[1])) as img:
+        assert img.size == (300, 200), img.size
     print("ok: a re-encoded photo keeps the camera's rotation, odd EXIF tags or not")
 
 

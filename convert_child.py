@@ -352,6 +352,16 @@ def _has_second_frame(data: bytes) -> bool:
     return True
 
 
+def _turn_upright(image: Image.Image) -> None:
+    """按相机方向就地转正。
+
+    exif_transpose 先转像素、后把 EXIF 写回去：写不回去的标签（例如 ResolutionUnit 记成了文字）出错时图已经
+    转好了；整段坏掉的 EXIF 读不出方向，保持原样。两种情况都不该让整张图失败。
+    """
+    with contextlib.suppress(Exception):
+        ImageOps.exif_transpose(image, in_place=True)
+
+
 def _flatten_for_jpeg(image: Image.Image) -> Image.Image:
     """JPEG 不支持透明通道，将带 alpha 的图片平铺到白色背景。"""
     if image.mode in {"RGBA", "LA", "PA"} or (image.mode == "P" and "transparency" in image.info):
@@ -369,18 +379,6 @@ def _coerce_rgb_like(image: Image.Image) -> Image.Image:
     if image.mode == "P":
         return image.convert("RGBA" if "transparency" in image.info else "RGB")
     return image.convert("RGBA" if "A" in image.getbands() else "RGB")
-
-
-def _transpose_by_exif(image: Image.Image) -> Image.Image:
-    """按相机方向把像素转正。
-
-    原图的 EXIF 本来就不进结果，先从 info 里摘掉：exif_transpose 会把它写回去，里面有写不回去的标签
-    （例如 ResolutionUnit 记成了文字）时整张图就失败了。方向在摘掉之前读出来，Pillow 记着。
-    """
-    image.getexif()
-    for key in ("exif", "Raw profile type exif"):
-        image.info.pop(key, None)
-    return ImageOps.exif_transpose(image)
 
 
 def _resize_keep_aspect(image: Image.Image, factor: float) -> Image.Image:
@@ -511,7 +509,7 @@ def inbound_image(
         image = _open_image(data)
 
     # 重新编码后 EXIF 不在了：先按相机方向转正
-    image = _transpose_by_exif(image)
+    _turn_upright(image)
     downscaled = False
     if oversized:
         image = _resize_keep_aspect(image, max_dimension / max(image.size))
@@ -648,7 +646,7 @@ def vlm_image(
         image = _open_image(data)
 
     # EXIF 方向必须先转正：转码后 EXIF 会丢失
-    image = _transpose_by_exif(image)
+    _turn_upright(image)
     image = _flatten_for_jpeg(image) if convert_format == "jpeg" else _coerce_rgb_like(image)
     if max(image.size) > max_dimension:
         image = _resize_keep_aspect(image, max_dimension / max(image.size))
