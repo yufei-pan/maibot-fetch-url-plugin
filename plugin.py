@@ -2,6 +2,7 @@
 
 提供 ``fetch_url`` 工具：
 - 网页 / PDF：优先通过 jina.ai Reader 转 Markdown，失败时回退到本地抓取 + markdownify / pypdf；
+- 抓到的字节一律交给 ``convert_child.py`` 在子进程里解析（本文件不导入 bs4 / markdownify / pypdf / Pillow）；
 - 图片：下载后仅对不支持格式转码；可接受格式原样回传（体积压缩交由 image-recompress 等入站插件）
 - 支持抓取结果内存缓存（TTL）、JSON 友好展示、页面元信息；
 - 支持 start_char / end_char 分页窗口、超长内容 LLM 总结（注入人设）或截断；
@@ -13,10 +14,10 @@
 from __future__ import annotations
 
 import asyncio
-import codecs
+import contextlib
 import ipaddress
 import json
-import math
+import os
 import re
 import shutil
 import socket
@@ -28,7 +29,6 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
-from io import BytesIO
 from pathlib import Path
 from types import UnionType
 from typing import Any, Literal, Union, get_args, get_origin
@@ -36,8 +36,6 @@ from urllib.parse import urljoin, urlparse
 from urllib.request import getproxies, proxy_bypass
 
 import httpx
-from bs4 import BeautifulSoup
-from bs4.dammit import EncodingDetector
 from maibot_sdk import API, Field, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.config import (
     extract_plugin_config_version,
@@ -46,8 +44,6 @@ from maibot_sdk.config import (
     validate_plugin_config,
 )
 from maibot_sdk.types import ToolParameterInfo, ToolParamType
-from markdownify import MarkdownConverter
-from PIL import Image, ImageOps, ImageSequence
 from pydantic import BaseModel, ConfigDict, ValidationError
 from pydantic import Field as PydanticField
 
@@ -84,23 +80,6 @@ _MD_IMAGE_RE = re.compile(
 # 附加到网页内嵌图 alt 的提示，引导模型再次调用 fetch_url 拉取原图
 _ALT_FETCH_HINT = "You can call fetch_url again to obtain this image."
 
-# 直接抓取图片（入站 content_items）的质量搜索 / 尺寸缩放迭代上限
-_MAX_INBOUND_QUALITY_ITERATIONS = 6
-_MAX_INBOUND_DOWNSCALE_ITERATIONS = 8
-
-# VLM alt 体积估算用的试编码像素数上限（编码耗时大致与像素数成正比，
-# 试编码成本仅为全尺寸压缩的几个百分点）
-_PROBE_MAX_PIXELS = 65536
-
-# VLM 单次估算模式的目标比例：估算目标 = target_image_size × 该比例，预留些许上下浮动空间
-_SINGLE_PASS_TARGET_RATIO = 0.9
-
-# 动图帧缺省时长（毫秒），与 Pillow 对 GIF 的常见缺省值一致
-_DEFAULT_FRAME_DURATION_MS = 100
-
-# 能承载动画的输出格式：webp→动态 WebP，png→APNG，gif→动态 GIF；jpeg 不支持
-_ANIMATED_CAPABLE_FORMATS = {"webp", "png", "gif"}
-
 # 动图处理策略：keep_animated=保留动画按输出格式编码；skip=动图原样放行；first_frame=只保留首帧
 _VALID_ANIMATED_POLICIES = ("keep_animated", "skip", "first_frame")
 
@@ -114,8 +93,8 @@ _MAX_SUMMARIZE_INPUT_CHARS = 60000
 # 描述缓存延迟写盘秒数
 _CACHE_FLUSH_DELAY_SECONDS = 5.0
 
-# 网页 / 文本 / jina 正文的下载上限（图片与 PDF 仍用 fetch.max_download_size）。解析 HTML 的耗时与内存
-# 随体积增长，实测 4 MB：文章类页面约 10 s、多占 0.2 GB；刻意构造的页面最长约 45 s、1.1 GB
+# 网页 / 文本 / jina 正文的下载上限，超过只取开头（图片与 PDF 仍用 fetch.max_download_size）。
+# 解析 HTML 的耗时随体积增长：实测 4 MB 的文章约 8 s CPU，再大就赶不上下面的软时限
 _MAX_TEXT_DOWNLOAD_SIZE = 4 * 1024 * 1024
 
 # 一次直接抓取总时限的上限（秒）：默认工具超时 195 s 减去 jina 30 s 与 LLM 总结 120 s
@@ -124,17 +103,24 @@ _DIRECT_DEADLINE_CAP_S = 45.0
 # 抓取缓存的总字节上限：默认单次下载上限 64 MB，装得下两个这样的最大条目
 _FETCH_CACHE_MAX_BYTES = 128 * 1024 * 1024
 
-# 解码像素预算（宽 × 高 × 帧数）：Pillow 默认的 MAX_IMAGE_PIXELS（超过即告警疑似解压炸弹）。
-# 实测单张这么大的图缩放转码，峰值多占 0.55–0.9 GB
-_MAX_DECODE_PIXELS = 89_478_485
+# 转换子进程（convert_child.py）的上限
+_CHILD_LIMITS = {
+    "cpu_seconds": 30,
+    "memory_bytes": 1536 * 1024 * 1024,
+    "soft_seconds": 15,
+    "text_chars": _MAX_TEXT_DOWNLOAD_SIZE,
+}
+_CHILD_WALL_SECONDS = 45.0
+_CHILD_SLOTS = 2
+_PIPE_CHUNK = 64 * 1024  # Linux 管道的默认容量
 
-# markdownify 有几处平方级代码（<ol> 编号、<thead> / <tbody> 里的行）和随嵌套层数放大的缩进，
-# 几百 KB 的页面就能转几分钟；超过时限（秒）改为纯文本。15 s 是默认工具超时 195 s 减去 jina 30 s、
-# 直接抓取 30 s、总结 120 s 剩下的部分；实测下载上限 4 MB 的文章类页面约需 10 s
-_MARKDOWNIFY_DEADLINE_S = 15.0
-# colspan=N 会生成 N 个单元格（单个截到 1000），这是内存问题，时限拦不住：合计超过下值就去掉
-# colspan。实测合计 1000 万多占 0.56 GB，1 万不到 1 MB
-_MARKDOWNIFY_MAX_COLSPAN = 10_000
+# 标题、摘要、日期、内容类型由网页的主人决定，进回复前截到这个长度（搜索引擎展示的摘要也不到 300 字符）；
+# 地址放宽，带签名的下载链接常有一两千字符
+_MAX_FIELD_CHARS = 300
+_MAX_URL_CHARS = 2000
+
+# Markdown 里的第一个一级标题
+_MD_TITLE_RE = re.compile(r"^[ \t]*# +(\S.*)", re.MULTILINE)
 
 # NAT64 公知前缀（RFC 6052），低 32 位是 IPv4 地址
 _NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
@@ -194,6 +180,20 @@ def resolve_llm_route(
     return None, name
 
 
+def _clip(value: Any, limit: int) -> str:
+    """截断外来文字，免得它撑大回复。"""
+    text = str(value)
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _join_url(base_url: str, link: str) -> str:
+    """补全相对链接；拼不出来的（如 ``http://[your-server]/``）原样保留。"""
+    try:
+        return urljoin(base_url, link)
+    except ValueError:
+        return link
+
+
 def _format_exception(exc: BaseException) -> str:
     """格式化异常为简短可读文本。"""
     message = str(exc).strip()
@@ -249,101 +249,7 @@ def _append_alt_fetch_hint(markdown: str) -> str:
     return _MD_IMAGE_RE.sub(replace, markdown)
 
 
-def _looks_like_json(text: str) -> bool:
-    """粗略判断文本是否像 JSON。"""
-    stripped = text.lstrip("\ufeff").strip()
-    return bool(stripped) and stripped[0] in "{["
-
-
-def _format_json_as_markdown(text: str) -> str:
-    """将 JSON 文本格式化为 Markdown 代码块；解析失败时原样返回。"""
-    stripped = text.lstrip("\ufeff").strip()
-    if not stripped:
-        return text
-    try:
-        obj = json.loads(stripped)
-    except json.JSONDecodeError:
-        return text
-    formatted = json.dumps(obj, ensure_ascii=False, indent=2)
-    return f"```json\n{formatted}\n```"
-
-
-def _metadata_from_json_text(text: str) -> dict[str, str]:
-    """从 JSON 文档中提取常见展示字段。"""
-    metadata: dict[str, str] = {}
-    try:
-        obj = json.loads(text.lstrip("\ufeff").strip())
-    except json.JSONDecodeError:
-        return metadata
-    if not isinstance(obj, dict):
-        return metadata
-    field_map = (
-        ("title", ("title",)),
-        ("description", ("description", "summary", "abstract")),
-        ("published_at", ("published_at", "publish_time", "date", "created_at", "updated_at")),
-    )
-    for target, keys in field_map:
-        for key in keys:
-            value = obj.get(key)
-            if value not in (None, ""):
-                metadata[target] = str(value).strip()
-                break
-    return metadata
-
-
-def _metadata_from_markdown(markdown: str) -> dict[str, str]:
-    """从 Markdown 首行一级标题推断页面标题。"""
-    for line in markdown.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("# "):
-            title = stripped[2:].strip()
-            if title:
-                return {"title": title}
-            break
-    return {}
-
-
-def _extract_html_metadata(html: str) -> dict[str, str]:
-    """从 HTML 提取标题与常见 meta 字段。"""
-    soup = BeautifulSoup(html, "html.parser")
-    metadata: dict[str, str] = {}
-
-    if soup.title and soup.title.string:
-        title = soup.title.string.strip()
-        if title:
-            metadata["title"] = title
-
-    def _meta_value(*names: str) -> str:
-        for name in names:
-            tag = soup.find("meta", attrs={"name": name}) or soup.find("meta", attrs={"property": name})
-            if tag is not None:
-                content = tag.get("content")
-                if content:
-                    return str(content).strip()
-        return ""
-
-    description = _meta_value("description", "og:description", "twitter:description")
-    if description:
-        metadata["description"] = description
-
-    published_at = _meta_value(
-        "article:published_time",
-        "og:article:published_time",
-        "pubdate",
-        "date",
-        "publishdate",
-    )
-    if published_at:
-        metadata["published_at"] = published_at
-
-    og_title = _meta_value("og:title", "twitter:title")
-    if og_title and "title" not in metadata:
-        metadata["title"] = og_title
-
-    return metadata
-
-
-def _format_metadata_notice_lines(
+def _page_notice(
     metadata: Mapping[str, str],
     *,
     requested_url: str,
@@ -351,8 +257,10 @@ def _format_metadata_notice_lines(
     content_type: str = "",
     provider: str = "",
     from_cache: bool = False,
-) -> list[str]:
-    """把页面元信息格式化为返回正文中的说明行。"""
+) -> tuple[dict[str, str], list[str]]:
+    """返回 (随结果返回的元信息, 返回正文中的说明行)。网页给的文字只在这里进入回复，长度也只在这里截断。"""
+    metadata = {key: _clip(value, _MAX_FIELD_CHARS) for key, value in metadata.items()}
+    requested_url, final_url = _clip(requested_url, _MAX_URL_CHARS), _clip(final_url, _MAX_URL_CHARS)
     lines: list[str] = []
     if metadata.get("title"):
         lines.append(f"标题：{metadata['title']}")
@@ -364,45 +272,14 @@ def _format_metadata_notice_lines(
         lines.append(f"请求 URL：{requested_url}")
     lines.append(f"最终 URL：{final_url}")
     if content_type:
-        lines.append(f"内容类型：{content_type}")
+        lines.append(f"内容类型：{_clip(content_type, _MAX_FIELD_CHARS)}")
     if provider:
         lines.append(f"解析方式：{provider}")
+    if metadata.get("note"):
+        lines.append(f"注意：{metadata['note']}")
     if from_cache:
         lines.append("（命中抓取缓存）")
-    return lines
-
-
-def _pdf_to_markdown_blocking(data: bytes) -> tuple[str, dict[str, str]]:
-    """用 pypdf 从 PDF 字节提取文本并转为分页 Markdown。"""
-    try:
-        from pypdf import PdfReader
-    except ImportError as exc:
-        raise FetchUrlError("本地 PDF 解析需要 pypdf 依赖，请检查插件依赖是否已安装") from exc
-
-    reader = PdfReader(BytesIO(data))
-    metadata: dict[str, str] = {"content_type": "application/pdf"}
-
-    doc_info = reader.metadata
-    if doc_info is not None:
-        title = getattr(doc_info, "title", None)
-        if title:
-            metadata["title"] = str(title).strip()
-        author = getattr(doc_info, "author", None)
-        if author:
-            metadata["author"] = str(author).strip()
-
-    parts: list[str] = []
-    for index, page in enumerate(reader.pages, start=1):
-        text = (page.extract_text() or "").strip()
-        if text:
-            parts.append(f"## 第 {index} 页\n\n{text}")
-
-    if not parts:
-        raise FetchUrlError(
-            "未能从 PDF 提取到文本（可能是扫描件或图片型 PDF），请启用 jina 后重试"
-        )
-
-    return "\n\n".join(parts), metadata
+    return metadata, lines
 
 
 def _is_private_address(address: str) -> bool:
@@ -514,567 +391,47 @@ class _GuardedTransport(httpx.AsyncBaseTransport):
             await transport.aclose()
 
 
-async def _read_limited(chunks: AsyncIterator[bytes], limit: int, label: str, head: bytes = b"") -> bytes:
-    """读完响应正文，累计超过 limit 即中止；head 是已经读出的开头部分。"""
-    buffer = bytearray(head)
-    if len(buffer) <= limit:
+async def _check_response(response: httpx.Response) -> None:
+    """httpx 的响应钩子，重定向的每一跳都经过：读正文之前先挡掉会在内存里无限膨胀的两种。"""
+    if response.has_redirect_location:
+        # httpx 会把重定向的正文整个读进内存，不设上限；没有人看它，直接丢掉
+        await response.stream.aclose()
+        response.stream = httpx.ByteStream(b"")
+        response.headers.pop("content-encoding", None)
+        return
+    codings = [item.strip().lower() for item in response.headers.get_list("content-encoding", split_commas=True)]
+    # 套两层压缩时几百字节就能解出几 GB；br 与 zstd 没有请求过，解压也不限大小。
+    # 其余的名字（有的服务器误写成 none、utf-8）httpx 一律当作没有压缩
+    if len(codings) > 1 or codings[:1] in (["br"], ["zstd"]):
+        raise httpx.DecodingError(
+            f"不接受的内容编码：{_clip(', '.join(codings), _MAX_FIELD_CHARS)}", request=response.request
+        )
+
+
+async def _read_up_to(chunks: AsyncIterator[bytes], limit: int, head: bytes = b"") -> tuple[bytes, bool]:
+    """读响应正文，最多 limit 字节；head 是已经读出的开头部分。返回 (正文, 是否还有没读的)。"""
+    buffer = bytearray(memoryview(head)[:limit])
+    more = len(head) > limit
+    if not more:
         async for chunk in chunks:
-            buffer.extend(chunk)
-            if len(buffer) > limit:
+            room = limit - len(buffer)
+            buffer += memoryview(chunk)[:room]  # 一个 64 KB 的网络块能解压出 64 MB，只拷贝要的部分
+            if len(chunk) > room:
+                more = True
                 break
-    if len(buffer) > limit:
+    return bytes(buffer), more
+
+
+async def _read_whole(chunks: AsyncIterator[bytes], limit: int, label: str, head: bytes = b"") -> bytes:
+    """读完响应正文，超过 limit 即中止（图片与 PDF 缺了后半截就没有用）。"""
+    data, more = await _read_up_to(chunks, limit, head)
+    if more:
         raise FetchUrlError(f"{label}超过下载大小上限（{limit} 字节），已中止下载")
-    return bytes(buffer)
+    return data
 
 
-def _decode_text(data: bytes, charset: str | None, content_type: str) -> str:
-    """按响应头的 charset 解码；头里没有时用页面自己的声明（<meta charset> / XML 声明），再退回 UTF-8。"""
-    is_markup = "html" in content_type or "xml" in content_type or content_type in {"", "application/octet-stream"}
-    if not charset and is_markup:
-        # HTML 标准要求声明写在前 1024 字节内，放宽到 4 KB 容忍不规范页面。
-        # 不扫更长：bs4 的匹配在大量未闭合的 “<meta” 上是平方级的
-        charset = EncodingDetector.find_declared_encoding(data[:4096], is_html=True)
-    try:
-        codec = codecs.lookup(charset or "utf-8").name
-        if codec in {"punycode", "idna"}:  # 不是网页编码，且解码是平方级的
-            codec = "utf-8"
-        elif codec in {"gb2312", "gbk"}:  # WHATWG 编码标准：按超集解码（网页常在 gb2312 下用 GBK 字）
-            codec = "gb18030"
-        return data.decode(codec, errors="replace")
-    except (LookupError, ValueError):
-        return data.decode("utf-8", errors="replace")
-
-
-class _DeadlineConverter(MarkdownConverter):
-    """每处理一个元素检查一次时限的 markdownify 转换器。"""
-
-    def __init__(self, deadline: float, **options: Any) -> None:
-        super().__init__(**options)
-        self._deadline = deadline
-
-    def process_tag(self, *args: Any, **kwargs: Any) -> Any:
-        result = super().process_tag(*args, **kwargs)
-        # 在返回时检查：子元素处理完后逐层向上的缩进（嵌套引用 / 列表）同样受限
-        if time.monotonic() > self._deadline:
-            raise TimeoutError("markdownify 转换超过时限")
-        return result
-
-
-# --------------------------------------------------------------------------- #
-# 图片处理（阻塞函数，统一通过 asyncio.to_thread 调用）
-# --------------------------------------------------------------------------- #
-
-
-def _flatten_for_jpeg(image: Image.Image) -> Image.Image:
-    """JPEG 不支持透明通道，将带 alpha 的图片平铺到白色背景。"""
-    if image.mode in {"RGBA", "LA", "PA"} or (image.mode == "P" and "transparency" in image.info):
-        rgba_image = image.convert("RGBA")
-        background = Image.new("RGB", rgba_image.size, (255, 255, 255))
-        background.paste(rgba_image, mask=rgba_image.split()[-1])
-        return background
-    return image.convert("RGB")
-
-
-def _coerce_rgb_like(image: Image.Image) -> Image.Image:
-    """将冷门色彩模式（CMYK / P / I;16 等）规范到 webp/png 可编码的模式。"""
-    if image.mode in {"RGB", "RGBA", "L", "LA"}:
-        return image
-    if image.mode == "P":
-        return image.convert("RGBA" if "transparency" in image.info else "RGB")
-    return image.convert("RGBA" if "A" in image.getbands() else "RGB")
-
-
-def _encode_inbound_image(
-    image: Image.Image,
-    fmt: str,
-    quality: int | None,
-    *,
-    keep_animation: bool = False,
-    animation_source: Image.Image | None = None,
-) -> bytes:
-    """将图片编码为目标格式字节（直接抓取入站路径）。"""
-    buffer = BytesIO()
-    if fmt == "jpeg":
-        _flatten_for_jpeg(image).save(buffer, format="JPEG", quality=quality or 80, optimize=True)
-    elif fmt == "webp":
-        if keep_animation and animation_source is not None:
-            animation_source.save(buffer, format="WEBP", save_all=True, quality=quality or 80)
-        else:
-            _coerce_rgb_like(image).save(buffer, format="WEBP", quality=quality or 80, method=4)
-    elif fmt == "png":
-        _coerce_rgb_like(image).save(buffer, format="PNG", optimize=True)
-    elif fmt == "gif":
-        if keep_animation and animation_source is not None:
-            animation_source.save(buffer, format="GIF", save_all=True)
-        else:
-            image.convert("RGB").save(buffer, format="GIF")
-    else:
-        raise FetchUrlError(f"不支持的转换目标格式：{fmt}")
-    return buffer.getvalue()
-
-
-def _adaptive_quality_search_inbound(
-    image: Image.Image,
-    fmt: str,
-    target_size: int,
-    quality_start: int,
-    quality_floor: int,
-    *,
-    keep_animation: bool = False,
-    animation_source: Image.Image | None = None,
-) -> tuple[bytes, int, bool]:
-    """入站路径自适应质量搜索：按 ``q × sqrt(target/actual)`` 启发式跳跃。
-
-    Returns:
-        (编码结果, 最终质量, 是否满足大小目标)
-    """
-    quality = max(quality_floor, min(100, quality_start))
-    encoded = b""
-    for _ in range(_MAX_INBOUND_QUALITY_ITERATIONS):
-        encoded = _encode_inbound_image(
-            image, fmt, quality, keep_animation=keep_animation, animation_source=animation_source
-        )
-        if len(encoded) <= target_size:
-            return encoded, quality, True
-        if quality <= quality_floor:
-            break
-        estimated = int(quality * math.sqrt(target_size / len(encoded)))
-        quality = max(quality_floor, min(quality - 5, estimated))
-    return encoded, quality, False
-
-
-def _check_pixels(image: Image.Image) -> None:
-    """解码前按文件头声明的尺寸把关（见 _MAX_DECODE_PIXELS）。"""
-    if image.width * image.height > _MAX_DECODE_PIXELS:
-        raise FetchUrlError(f"图片像素过多（{image.width}x{image.height}），超过解码上限")
-
-
-def _all_frames_fit(data: bytes) -> bool:
-    """整段动画解码出来是否仍在像素预算内。
-
-    逐帧累加实际尺寸：GIF 的后续帧可能撑大画布（``n_frames`` 看不出来），TIFF / MPO 各页尺寸可以
-    不同。另开一个对象走帧（走过的帧会被解码），超出预算的那一帧不会被解码。
-    """
-    total = 0
-    try:
-        with Image.open(BytesIO(data)) as image:
-            for index in range(getattr(image, "n_frames", 1)):
-                image.seek(index)
-                total += image.width * image.height
-                if total > _MAX_DECODE_PIXELS:
-                    return False
-    except Image.DecompressionBombError:  # 某一帧超过了 Pillow 的硬上限
-        return False
-    return True
-
-
-def _normalize_inbound_image_blocking(
-    data: bytes,
-    *,
-    acceptable_formats: set[str],
-    convert_format: str,
-    max_image_size: int,
-    max_dimension: int,
-    quality_start: int,
-    quality_floor: int,
-) -> dict[str, Any]:
-    """直接抓取图片 URL 时的转码 / 预处理（入站 content_items 路径）。
-
-    同时满足「格式在 ``acceptable_formats`` 内」「体积 ≤ ``max_image_size``」
-    「最长边 ≤ ``max_dimension``」时原样回传；否则按 ``convert_format``、
-    ``quality_start`` / ``quality_floor`` 预处理编码，以 ``max_image_size`` 为体积目标，
-    并遵守 ``max_dimension`` 预缩放。
-    """
-    with Image.open(BytesIO(data)) as probe:
-        probe.verify()
-
-    image = Image.open(BytesIO(data))
-    _check_pixels(image)
-    image.load()
-    src_format = _normalize_image_format(image.format or "")
-    animated = getattr(image, "n_frames", 1) > 1
-    within_dimension = max_dimension <= 0 or max(image.size) <= max_dimension
-
-    if src_format in acceptable_formats and len(data) <= max_image_size and within_dimension:
-        return {
-            "data": data,
-            "format": src_format,
-            "width": image.width,
-            "height": image.height,
-            "converted": False,
-            "quality": None,
-            "downscaled": False,
-            "animation_preserved": animated,
-            "original_format": src_format,
-            "original_size": len(data),
-        }
-
-    target_fmt = convert_format
-    keep_animation = animated and target_fmt in {"webp", "gif"} and _all_frames_fit(data)
-    work = image
-    if animated:
-        image.seek(0)
-        work = image.copy()
-    downscaled = False
-
-    if max(work.size) > max_dimension:
-        work = _resize_keep_aspect(work, max_dimension / max(work.size))
-        keep_animation = False
-        downscaled = True
-
-    final_quality: int | None = None
-    if target_fmt in {"webp", "jpeg"}:
-        encoded, final_quality, fits = _adaptive_quality_search_inbound(
-            work,
-            target_fmt,
-            max_image_size,
-            quality_start,
-            quality_floor,
-            keep_animation=keep_animation,
-            animation_source=image if keep_animation else None,
-        )
-        if keep_animation and not fits:
-            keep_animation = False
-            encoded, final_quality, fits = _adaptive_quality_search_inbound(
-                work, target_fmt, max_image_size, quality_start, quality_floor
-            )
-    else:
-        encoded = _encode_inbound_image(
-            work,
-            target_fmt,
-            None,
-            keep_animation=keep_animation,
-            animation_source=image if keep_animation else None,
-        )
-        fits = len(encoded) <= max_image_size
-
-    for _ in range(_MAX_INBOUND_DOWNSCALE_ITERATIONS):
-        if fits:
-            break
-        factor = math.sqrt(max_image_size / len(encoded))
-        factor = max(0.3, min(0.95, factor))
-        if min(work.size) <= 16:
-            break
-        keep_animation = False
-        work = _resize_keep_aspect(work, factor)
-        downscaled = True
-        if target_fmt in {"webp", "jpeg"}:
-            encoded = _encode_inbound_image(work, target_fmt, quality_floor)
-            final_quality = quality_floor
-        else:
-            encoded = _encode_inbound_image(work, target_fmt, None)
-        fits = len(encoded) <= max_image_size
-
-    with Image.open(BytesIO(encoded)) as output_probe:
-        output_width, output_height = output_probe.size
-
-    return {
-        "data": encoded,
-        "format": target_fmt,
-        "width": output_width,
-        "height": output_height,
-        "converted": True,
-        "quality": final_quality,
-        "downscaled": downscaled,
-        "animation_preserved": keep_animation,
-        "original_format": src_format or "unknown",
-        "original_size": len(data),
-    }
-
-
-# --------------------------------------------------------------------------- #
-# VLM alt 图片压缩（体积估算单次编码，与入站路径独立）
-# --------------------------------------------------------------------------- #
-
-
-def _prepare_static_frame(image: Image.Image, fmt: str) -> Image.Image:
-    """把静态图（或动图首帧）整理为适合目标格式编码的模式。
-
-    - 先应用 EXIF 方向（转码后 EXIF 会丢失，必须先转正）；
-    - jpeg 不支持透明，把 alpha 拍平到白色背景；
-    - webp / png / gif 走 :func:`_coerce_rgb_like`，保留可保留的透明通道。
-    """
-    normalized = ImageOps.exif_transpose(image)
-    if fmt == "jpeg":
-        return _flatten_for_jpeg(normalized)
-    return _coerce_rgb_like(normalized)
-
-
-def _quality_adjustable(fmt: str) -> bool:
-    """输出是否能通过降质量缩小体积：png / gif 不行，只能缩像素尺寸。"""
-    return fmt in {"webp", "jpeg"}
-
-
-def _encode_static_image(image: Image.Image, fmt: str, quality: int | None) -> bytes:
-    """将单帧静态图编码为目标格式字节（VLM 路径；png / gif 忽略 quality）。"""
-    buffer = BytesIO()
-    if fmt == "jpeg":
-        _flatten_for_jpeg(image).save(buffer, format="JPEG", quality=quality or 80, optimize=True)
-    elif fmt == "webp":
-        _coerce_rgb_like(image).save(buffer, format="WEBP", quality=quality or 80, method=4)
-    elif fmt == "png":
-        _coerce_rgb_like(image).save(buffer, format="PNG", optimize=True)
-    elif fmt == "gif":
-        image.convert("RGB").save(buffer, format="GIF")
-    else:
-        raise FetchUrlError(f"不支持的转换目标格式：{fmt}")
-    return buffer.getvalue()
-
-
-def _encode_animated(image: Image.Image, fmt: str, quality: int) -> bytes:
-    """把多帧图片整体转为动画，保留每帧时长与循环次数。
-
-    webp 输出为动态 WebP，png 输出为 APNG，gif 输出为动态 GIF；均保留逐帧时长与 loop。
-    一次性整图编码（不做多轮质量搜索），符合单次压缩的资源约束。
-    """
-    frames: list[Image.Image] = []
-    durations: list[int] = []
-    for frame in ImageSequence.Iterator(image):
-        frames.append(frame.convert("RGBA"))
-        durations.append(int(frame.info.get("duration", _DEFAULT_FRAME_DURATION_MS)) or _DEFAULT_FRAME_DURATION_MS)
-
-    buffer = BytesIO()
-    loop = int(image.info.get("loop", 0))
-    if fmt == "webp":
-        frames[0].save(
-            buffer,
-            format="WEBP",
-            save_all=True,
-            append_images=frames[1:],
-            duration=durations,
-            loop=loop,
-            quality=quality,
-            method=4,
-        )
-    elif fmt == "png":
-        # APNG：PNG 无损，固定最高压缩率
-        frames[0].save(
-            buffer,
-            format="PNG",
-            save_all=True,
-            append_images=frames[1:],
-            duration=durations,
-            loop=loop,
-            optimize=True,
-            compress_level=9,
-        )
-    else:
-        # 动态 GIF：Pillow 会把 RGBA 帧量化到调色板
-        frames[0].save(
-            buffer,
-            format="GIF",
-            save_all=True,
-            append_images=frames[1:],
-            duration=durations,
-            loop=loop,
-            disposal=2,
-        )
-    return buffer.getvalue()
-
-
-def _resize_keep_aspect(image: Image.Image, factor: float) -> Image.Image:
-    """按比例缩小图片，保持纵横比，最小边长 16 像素。"""
-    new_width = max(16, round(image.width * factor))
-    new_height = max(16, round(image.height * factor))
-    return _coerce_rgb_like(image).resize((new_width, new_height), Image.Resampling.LANCZOS)
-
-
-def _estimate_quality_and_scale(
-    image: Image.Image,
-    fmt: str,
-    target_size: int,
-    quality_start: int,
-    quality_floor: int,
-) -> tuple[int, float]:
-    """单次估算满足目标体积所需的质量，必要时附加一个等比缩放比例。
-
-    做法：把图片等比缩到不超过 ``_PROBE_MAX_PIXELS`` 像素做一次试编码，按像素数
-    外推全尺寸体积，再用 ``q × sqrt(目标/实际)`` 启发式反解质量。质量下限仍不够时，
-    按“体积近似随质量平方变化”的同一模型补一个缩放比例，保证仍然只做单次全尺寸编码。
-
-    png / gif 没有质量可调，超出目标时直接按“体积随像素数线性变化”反解缩放比例。
-
-    Returns:
-        (估算质量, 缩放比例)；比例为 1.0 表示无需缩放。
-    """
-    pixels = image.width * image.height
-    probe = image
-    if pixels > _PROBE_MAX_PIXELS:
-        probe = _resize_keep_aspect(image, math.sqrt(_PROBE_MAX_PIXELS / pixels))
-    probe_encoded = _encode_static_image(probe, fmt, quality_start)
-    estimated_full = len(probe_encoded) * pixels / (probe.width * probe.height)
-
-    if estimated_full <= target_size:
-        return quality_start, 1.0
-
-    if not _quality_adjustable(fmt):
-        # png / gif：只能缩小像素尺寸
-        scale = math.sqrt(target_size / estimated_full)
-        return quality_start, max(0.1, min(1.0, scale))
-
-    estimated_quality = int(quality_start * math.sqrt(target_size / estimated_full))
-    if estimated_quality >= quality_floor:
-        return estimated_quality, 1.0
-
-    # 质量压到下限仍不够：按 q² 体积模型估算下限时的体积，反解需要的缩放比例
-    estimated_at_floor = estimated_full * (quality_floor / quality_start) ** 2
-    scale = math.sqrt(target_size / estimated_at_floor)
-    return quality_floor, max(0.1, min(1.0, scale))
-
-
-def _encode_vlm_static_pipeline(
-    image: Image.Image,
-    fmt: str,
-    max_dimension: int,
-    max_quality: int,
-    min_quality: int,
-    target_image_size: int,
-) -> tuple[bytes, int | None, bool]:
-    """VLM 静态图单次编码：预缩放 → 始终按 ``target_image_size`` 体积估算编码。"""
-    prepared = _prepare_static_frame(image, fmt)
-    downscaled = False
-    if max_dimension > 0 and max(prepared.size) > max_dimension:
-        prepared = _resize_keep_aspect(prepared, max_dimension / max(prepared.size))
-        downscaled = True
-
-    adjustable = _quality_adjustable(fmt)
-    target_size = int(target_image_size * _SINGLE_PASS_TARGET_RATIO)
-    quality, scale = _estimate_quality_and_scale(prepared, fmt, target_size, max_quality, min_quality)
-    if scale < 1.0:
-        prepared = _resize_keep_aspect(prepared, scale)
-        downscaled = True
-    return (
-        _encode_static_image(prepared, fmt, quality if adjustable else None),
-        quality if adjustable else None,
-        downscaled,
-    )
-
-
-def _normalize_vlm_image_blocking(
-    data: bytes,
-    *,
-    convert_format: str,
-    target_image_size: int,
-    max_dimension: int,
-    max_quality: int,
-    min_quality: int,
-    animated_policy: str,
-    max_animation_frames: int,
-) -> dict[str, Any]:
-    """VLM alt 图片描述前的转码 / 压缩（始终走体积估算，配置见 ``[alt_text.image]``）。"""
-    with Image.open(BytesIO(data)) as probe:
-        probe.verify()
-
-    image = Image.open(BytesIO(data))
-    _check_pixels(image)
-    image.load()
-    src_format = _normalize_image_format(image.format or "")
-    is_animated = bool(getattr(image, "is_animated", False)) and getattr(image, "n_frames", 1) > 1
-    target_fmt = convert_format
-
-    keep_animation = is_animated and animated_policy == "keep_animated" and target_fmt in _ANIMATED_CAPABLE_FORMATS
-    if keep_animation and max_animation_frames > 0:
-        frame_count = getattr(image, "n_frames", 1)
-        if frame_count > max_animation_frames:
-            keep_animation = False
-    if keep_animation and not _all_frames_fit(data):
-        keep_animation = False  # 超过像素预算：只取首帧
-
-    if keep_animation:
-        encoded = _encode_animated(image, target_fmt, max_quality)
-        if len(encoded) <= target_image_size:
-            with Image.open(BytesIO(encoded)) as output_probe:
-                output_width, output_height = output_probe.size
-            return {
-                "data": encoded,
-                "format": target_fmt,
-                "width": output_width,
-                "height": output_height,
-                "converted": True,
-                "quality": max_quality if _quality_adjustable(target_fmt) else None,
-                "downscaled": False,
-                "animation_preserved": True,
-                "original_format": src_format or "unknown",
-                "original_size": len(data),
-            }
-
-    if is_animated:
-        image.seek(0)
-
-    encoded, final_quality, downscaled = _encode_vlm_static_pipeline(
-        image, target_fmt, max_dimension, max_quality, min_quality, target_image_size
-    )
-
-    with Image.open(BytesIO(encoded)) as output_probe:
-        output_width, output_height = output_probe.size
-
-    return {
-        "data": encoded,
-        "format": target_fmt,
-        "width": output_width,
-        "height": output_height,
-        "converted": True,
-        "quality": final_quality,
-        "downscaled": downscaled,
-        "animation_preserved": False,
-        "original_format": src_format or "unknown",
-        "original_size": len(data),
-    }
-
-
-def _prepare_vlm_image_blocking(
-    data: bytes,
-    min_dimension: int,
-    *,
-    convert_format: str,
-    target_image_size: int,
-    max_dimension: int,
-    max_quality: int,
-    min_quality: int,
-    animated_policy: str,
-    max_animation_frames: int,
-) -> dict[str, Any] | None:
-    """为 VLM 输入准备图片：经体积估算单次压缩管道转码后回传 base64。
-
-    由 ``[alt_text.image]`` 独立配置；始终经 :func:`_normalize_vlm_image_blocking` 体积估算压缩。
-
-    Returns:
-        dict | None: ``{"base64", "format", "width", "height"}``；
-        图片无效或最短边小于 ``min_dimension``（疑似图标）时返回 ``None``。
-    """
-    try:
-        with Image.open(BytesIO(data)) as probe:
-            probe.verify()
-        with Image.open(BytesIO(data)) as image:
-            _check_pixels(image)
-            image.load()
-            width, height = image.size
-    except Exception:
-        return None
-
-    if min(width, height) < min_dimension:
-        return None
-
-    try:
-        info = _normalize_vlm_image_blocking(
-            data,
-            convert_format=convert_format,
-            target_image_size=target_image_size,
-            max_dimension=max_dimension,
-            max_quality=max_quality,
-            min_quality=min_quality,
-            animated_policy=animated_policy,
-            max_animation_frames=max_animation_frames,
-        )
-    except (FetchUrlError, Exception):
-        return None
-
-    return {
-        "base64": b64encode(info["data"]).decode("ascii"),
-        "format": info["format"],
-        "width": info["width"],
-        "height": info["height"],
-    }
+def _cut_note(limit: int) -> str:
+    return f"正文超过 {limit} 字节，只下载了开头部分"
 
 
 # --------------------------------------------------------------------------- #
@@ -2301,6 +1658,7 @@ class FetchUrlPlugin(MaiBotPlugin):
         self._fetch_cache_ttl_seconds = DEFAULT_FETCH_CACHE_TTL_SECONDS
         self._fetch_cache_max_entries = DEFAULT_FETCH_CACHE_MAX_ENTRIES
         self._config_initialized = False
+        self._child_slots = asyncio.Semaphore(_CHILD_SLOTS)
 
     async def _llm_generate(self, prompt: Any, configured: str, **extra: Any) -> dict[str, Any]:
         """按配置调用 Host LLM：任务名走 ``task_name``，否则 ``model_name``。"""
@@ -2504,7 +1862,9 @@ class FetchUrlPlugin(MaiBotPlugin):
             headers={
                 "User-Agent": self._user_agent,
                 "Accept": "text/html,application/xhtml+xml,application/json,image/*,*/*",
+                "Accept-Encoding": "gzip, deflate",  # 装了 brotli / zstandard 时 httpx 默认还会要 br、zstd
             },
+            event_hooks={"response": [_check_response]},
             timeout=httpx.Timeout(effective_timeout, connect=min(effective_timeout, 10.0)),
             follow_redirects=True,
             **network,
@@ -2542,29 +1902,91 @@ class FetchUrlPlugin(MaiBotPlugin):
         if self._fetch_cache_enabled and self._fetch_cache is not None:
             self._fetch_cache.put(cache_key, payload)
 
-    def _text_content_to_markdown(
-        self,
-        text: str,
-        *,
-        content_type: str,
-        base_url: str,
-    ) -> tuple[str, dict[str, str]]:
-        """把探测到的文本 / HTML / JSON 正文转为 Markdown，并提取元信息。"""
-        metadata: dict[str, str] = {"content_type": content_type or "text/plain"}
+    # ------------------------------------------------------------------ #
+    # 转换子进程
+    # ------------------------------------------------------------------ #
+    async def _run_child(self, task: str, data: bytes, **options: Any) -> tuple[dict[str, Any], bytes]:
+        """在子进程里跑 convert_child.py 的一项任务，返回 (回答, 结果字节)。
 
-        if content_type == "application/json" or _looks_like_json(text):
-            metadata.update(_metadata_from_json_text(text))
-            return _format_json_as_markdown(text), metadata
+        超出上限、出错或起不来都抛 ``FetchUrlError``。取消本协程会结束子进程。
+        """
+        try:
+            async with asyncio.timeout(_CHILD_WALL_SECONDS), self._child_slots:
+                answer, result = await self._talk_to_child(task, data, options)
+        except TimeoutError:
+            answer = {"over_limit": True}
+        if answer.get("over_limit"):
+            self.ctx.logger.warning("转换子进程超出上限：task=%s, 输入 %d 字节, %s", task, len(data), answer)
+            raise FetchUrlError(f"{'图片' if 'image' in task else '页面'}转换超出上限（时间或内存），已中止")
+        if "error" in answer:
+            raise FetchUrlError(answer["error"])
+        return answer, result
 
-        if "html" in content_type or content_type in {"", "application/octet-stream"}:
-            metadata.update(_extract_html_metadata(text))
-            markdown = self._html_to_markdown_blocking(text, base_url)
-            return markdown, metadata
+    async def _talk_to_child(
+        self, task: str, data: bytes, options: dict[str, Any]
+    ) -> tuple[dict[str, Any], bytes]:
+        pipe = asyncio.subprocess.PIPE
+        try:
+            child = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-I",
+                str(self._plugin_dir / "convert_child.py"),
+                task,
+                json.dumps(_CHILD_LIMITS),
+                json.dumps(sys.path, default=str),
+                stdin=pipe,
+                stdout=pipe,
+                stderr=asyncio.subprocess.DEVNULL,
+                # 不把父进程的环境变量交给子进程；Windows 没有 SYSTEMROOT 时 Python 起不来
+                env={name: os.environ[name] for name in ("SYSTEMROOT",) if name in os.environ},
+            )
+        except OSError as exc:
+            raise FetchUrlError(f"无法启动转换子进程（{_format_exception(exc)}）") from exc
+        output = bytearray()
+        try:
+            greeting = await child.stdout.readline()
+            if greeting != b"ready\n":
+                reason = greeting.decode("utf-8", "replace").strip() or f"退出码 {await child.wait()}"
+                raise FetchUrlError(f"转换子进程没有就绪（{_clip(reason, _MAX_FIELD_CHARS)}）")
+            with contextlib.suppress(ConnectionError):  # 读到一半就被内核杀掉：下面看退出码
+                child.stdin.write(json.dumps(options).encode("ascii") + b"\n")
+                view = memoryview(data)
+                for start in range(0, len(view), _PIPE_CHUNK):  # 一次写完的话 asyncio 会再复制一份
+                    child.stdin.write(view[start : start + _PIPE_CHUNK])
+                    await child.stdin.drain()
+                child.stdin.close()
+            # 子进程的回答：一行 JSON 加正文（每个字符最多 4 字节）或图片
+            limit = 1024 * 1024 + max(4 * _MAX_TEXT_DOWNLOAD_SIZE, self._max_image_size)
+            while chunk := await child.stdout.read(_PIPE_CHUNK):
+                output += chunk
+                if len(output) > limit:
+                    return {"over_limit": True, "output": len(output)}, b""
+            if await child.wait():
+                return {"over_limit": True, "exit": child.returncode}, b""
+        finally:
+            if child.returncode is None:
+                child.kill()
+                await child.communicate()
+        header, _, result = output.partition(b"\n")
+        return json.loads(header), bytes(result)
 
-        if content_type.startswith("text/") or content_type in {"application/xml"}:
-            return text, metadata
+    async def _page_to_markdown(self, probe: dict[str, Any]) -> tuple[str, dict[str, str]]:
+        """把下载到的网页 / 文本 / JSON 转为 Markdown，返回 (正文, 元信息)。"""
+        answer, body = await self._run_child(
+            "page",
+            probe["data"],
+            content_type=probe["content_type"],
+            charset=probe["encoding"],
+            base_url=probe["final_url"],
+        )
+        return self._text_from_child(answer, body, probe["note"])
 
-        raise FetchUrlError(f"不支持直接解析的内容类型：{content_type or '未知'}（可尝试启用 jina）")
+    @staticmethod
+    def _text_from_child(answer: dict[str, Any], body: bytes, note: str = "") -> tuple[str, dict[str, str]]:
+        metadata: dict[str, str] = answer["metadata"]
+        if notes := "；".join(filter(None, (note, answer["note"]))):
+            metadata["note"] = notes
+        return body.decode("utf-8"), metadata
 
     # ------------------------------------------------------------------ #
     # 抓取与内容类型探测
@@ -2582,49 +2004,62 @@ class FetchUrlPlugin(MaiBotPlugin):
         if cookie_header:
             headers["Cookie"] = cookie_header
 
-        async with asyncio.timeout(self._direct_deadline()), client.stream("GET", url, headers=headers) as response:
-            response.raise_for_status()
-            final_url = str(response.url)
-            content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+        is_image = False
+        try:
+            async with (
+                asyncio.timeout(self._direct_deadline()),
+                client.stream("GET", url, headers=headers) as response,
+            ):
+                response.raise_for_status()
+                final_url = str(response.url)
+                content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
 
-            iterator = response.aiter_bytes()
-            header_bytes = bytearray()
-            async for chunk in iterator:
-                header_bytes.extend(chunk)
-                if len(header_bytes) >= _SNIFF_MIN_BYTES:
-                    break
-            first_chunk = bytes(header_bytes)
+                iterator = response.aiter_bytes()
+                header_bytes = bytearray()
+                async for chunk in iterator:
+                    header_bytes.extend(chunk)
+                    if len(header_bytes) >= _SNIFF_MIN_BYTES:
+                        break
+                first_chunk = bytes(header_bytes)
 
-            sniffed_mime = _sniff_image_mime(first_chunk)
-            is_image = content_type.startswith("image/") or (
-                bool(sniffed_mime) and (not content_type or content_type == "application/octet-stream")
-            )
-            is_pdf = content_type == "application/pdf" or first_chunk.startswith(_PDF_MAGIC)
+                sniffed_mime = _sniff_image_mime(first_chunk)
+                is_image = content_type.startswith("image/") or (
+                    bool(sniffed_mime) and (not content_type or content_type == "application/octet-stream")
+                )
+                is_pdf = content_type == "application/pdf" or first_chunk.startswith(_PDF_MAGIC)
 
-            if is_image:
+                if is_image:
+                    return {
+                        "kind": "image",
+                        "data": await _read_whole(iterator, self._max_download_size, "图片", first_chunk),
+                        "content_type": content_type or sniffed_mime,
+                        "final_url": final_url,
+                    }
+
+                if is_pdf:
+                    return {"kind": "pdf", "content_type": content_type, "final_url": final_url}
+
+                if self._jina_enabled:
+                    return {"kind": "defer", "content_type": content_type, "final_url": final_url}
+
+                data, more = await _read_up_to(iterator, self._text_limit(), first_chunk)
                 return {
-                    "kind": "image",
-                    "data": await _read_limited(iterator, self._max_download_size, "图片", first_chunk),
-                    "content_type": content_type or sniffed_mime,
+                    "kind": "text",
+                    "data": data,
+                    "note": _cut_note(len(data)) if more else "",
+                    "content_type": content_type,
                     "final_url": final_url,
+                    "encoding": response.charset_encoding,
                 }
+        except (httpx.HTTPError, TimeoutError) as exc:
+            if not is_image:
+                raise
+            # 已经知道是图片：照实说，不交给 jina（它给的是文字，不是这张图）
+            slow = isinstance(exc, (httpx.TimeoutException, TimeoutError))
+            raise FetchUrlError(f"图片下载{'超时' if slow else '中断'}（{_format_exception(exc)}）") from exc
 
-            if is_pdf:
-                return {"kind": "pdf", "content_type": content_type, "final_url": final_url}
-
-            if self._jina_enabled:
-                return {"kind": "defer", "content_type": content_type, "final_url": final_url}
-
-            return {
-                "kind": "text",
-                "data": await _read_limited(iterator, self._text_limit(), "页面", first_chunk),
-                "content_type": content_type,
-                "final_url": final_url,
-                "encoding": response.charset_encoding,
-            }
-
-    async def _fetch_via_jina(self, url: str) -> str:
-        """通过 jina.ai Reader 抓取并返回 Markdown 文本。"""
+    async def _fetch_via_jina(self, url: str) -> tuple[str, str]:
+        """通过 jina.ai Reader 抓取，返回 (Markdown, 说明)。jina.timeout 是整次请求的总时限。"""
         headers: dict[str, str] = {
             "Accept": "text/plain",
             "X-Return-Format": "markdown",
@@ -2639,17 +2074,11 @@ class FetchUrlPlugin(MaiBotPlugin):
         if cookie_header:
             headers["X-Set-Cookie"] = cookie_header
 
-        async with self._build_client(timeout=self._jina_timeout) as client:
+        async with asyncio.timeout(self._jina_timeout), self._build_client(timeout=self._jina_timeout) as client:
             async with client.stream("GET", f"{JINA_READER_BASE}{url}", headers=headers) as response:
                 response.raise_for_status()
-                data = await _read_limited(response.aiter_bytes(), self._text_limit(), "jina 返回内容")
-                return _decode_text(data, response.charset_encoding, "text/plain")
-
-    def _convert_page(self, probe: dict[str, Any]) -> tuple[str, dict[str, str]]:
-        """解码并转换下载到的正文（阻塞实现，放到线程里跑）。"""
-        content_type: str = probe["content_type"]
-        text = _decode_text(probe["data"], probe["encoding"], content_type)
-        return self._text_content_to_markdown(text, content_type=content_type, base_url=probe["final_url"])
+                data, more = await _read_up_to(response.aiter_bytes(), self._text_limit())
+        return data.decode("utf-8", errors="replace"), _cut_note(len(data)) if more else ""
 
     async def _fetch_direct_markdown(
         self, client: httpx.AsyncClient, url: str, deadline: float
@@ -2659,14 +2088,14 @@ class FetchUrlPlugin(MaiBotPlugin):
         Returns:
             tuple: ``(markdown, final_url, metadata)``。
         """
-        probe = await self._probe_url_force_text(client, url, limit=self._text_limit(), deadline=deadline)
-        markdown, metadata = await asyncio.to_thread(self._convert_page, probe)
+        probe = await self._download_body(client, url, deadline=deadline)
+        markdown, metadata = await self._page_to_markdown(probe)
         return markdown, probe["final_url"], metadata
 
-    async def _probe_url_force_text(
-        self, client: httpx.AsyncClient, url: str, *, limit: int, deadline: float
+    async def _download_body(
+        self, client: httpx.AsyncClient, url: str, *, deadline: float, is_pdf: bool = False
     ) -> dict[str, Any]:
-        """强制下载完整正文（jina 回退路径使用）。"""
+        """下载正文（jina 回退路径使用）：PDF 要完整的，文本超过上限只取开头。"""
         headers: dict[str, str] = {}
         cookie_header = self._cookie_header_for(url)
         if cookie_header:
@@ -2675,35 +2104,17 @@ class FetchUrlPlugin(MaiBotPlugin):
         async with asyncio.timeout(deadline), client.stream("GET", url, headers=headers) as response:
             response.raise_for_status()
             content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+            if is_pdf:
+                data, more = await _read_whole(response.aiter_bytes(), self._max_download_size, "PDF"), False
+            else:
+                data, more = await _read_up_to(response.aiter_bytes(), self._text_limit())
             return {
-                "data": await _read_limited(response.aiter_bytes(), limit, "页面"),
+                "data": data,
+                "note": _cut_note(len(data)) if more else "",
                 "content_type": content_type,
                 "final_url": str(response.url),
                 "encoding": response.charset_encoding,
             }
-
-    @staticmethod
-    def _html_to_markdown_blocking(html: str, base_url: str) -> str:
-        """剔除噪声标签、补全相对链接后将 HTML 转为 Markdown（阻塞实现）。"""
-        soup = BeautifulSoup(html, "html.parser")
-        for tag in soup(["script", "style", "noscript", "template"]):
-            tag.decompose()
-        spanned = soup.find_all(["td", "th"], colspan=True)
-        spans = (str(tag["colspan"]) for tag in spanned)
-        if sum(min(1000, int(value)) for value in spans if value.isdecimal()) > _MARKDOWNIFY_MAX_COLSPAN:
-            for tag in spanned:
-                del tag["colspan"]
-        for anchor in soup.find_all("a", href=True):
-            anchor["href"] = urljoin(base_url, anchor["href"])
-        for img in soup.find_all("img"):
-            src = img.get("src")
-            if src:
-                img["src"] = urljoin(base_url, src)
-        converter = _DeadlineConverter(time.monotonic() + _MARKDOWNIFY_DEADLINE_S, heading_style="ATX")
-        try:
-            return converter.convert(str(soup)).strip()
-        except (TimeoutError, RecursionError):  # 太慢或嵌套太深：退回纯文本，正文照常给出
-            return soup.get_text("\n", strip=True)
 
     async def _download_image_bytes(
         self, client: httpx.AsyncClient, url: str, deadline: float
@@ -2716,7 +2127,7 @@ class FetchUrlPlugin(MaiBotPlugin):
         try:
             async with asyncio.timeout(deadline), client.stream("GET", url, headers=headers) as response:
                 response.raise_for_status()
-                return await _read_limited(response.aiter_bytes(), self._max_download_size, "图片")
+                return await _read_whole(response.aiter_bytes(), self._max_download_size, "图片")
         except Exception:
             return None
 
@@ -2737,6 +2148,29 @@ class FetchUrlPlugin(MaiBotPlugin):
             # 查询失败时不下结论，先尝试调用
             self._vlm_available = True
         return self._vlm_available
+
+    async def _prepare_vlm_image(self, data: bytes) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """按 ``[alt_text.image]`` 把图片转成送 VLM 的样子。
+
+        Returns:
+            tuple: ``(原图的 width / height / format, 送 VLM 的 base64 / format)``；
+            最短边小于 ``min_dimension``（疑似图标）时后者为 ``None``。
+        """
+        answer, encoded = await self._run_child(
+            "vlm_image",
+            data,
+            min_dimension=self._alt_min_dimension,
+            convert_format=self._alt_image_convert_format,
+            target_image_size=self._alt_image_target_size,
+            max_dimension=self._alt_image_max_dimension,
+            max_quality=self._alt_image_max_quality,
+            min_quality=self._alt_image_min_quality,
+            animated_policy=self._alt_image_animated_policy,
+            max_animation_frames=self._alt_image_max_animation_frames,
+        )
+        if not encoded:
+            return answer["source"], None
+        return answer["source"], {"base64": b64encode(encoded).decode("ascii"), "format": answer["format"]}
 
     async def _describe_image_with_vlm(self, image_payload: dict[str, Any]) -> str:
         """调用 VLM 为单张图片生成描述；失败返回空字符串。"""
@@ -2808,7 +2242,7 @@ class FetchUrlPlugin(MaiBotPlugin):
         seen: set[str] = set()
         ordered_srcs: list[str] = []
         for match in matches:
-            src = urljoin(base_url, match.group("src"))
+            src = _join_url(base_url, match.group("src"))
             if src.startswith(("http://", "https://")) and src not in seen:
                 seen.add(src)
                 ordered_srcs.append(src)
@@ -2818,46 +2252,33 @@ class FetchUrlPlugin(MaiBotPlugin):
         descriptions: dict[str, str] = {}
         async with self._build_client() as client:
             ranked_srcs = await self._rank_image_candidates(client, ordered_srcs)
-            time_left = self._direct_deadline()  # 各张图片的下载共用（VLM 调用的时间不计）
+            time_left = self._direct_deadline()  # 各张图片的下载与转码共用（VLM 调用的时间不计）
             for src in ranked_srcs:
                 if len(descriptions) >= self._alt_max_images or time_left <= 0:
                     break
                 started = time.monotonic()
                 data = await self._download_image_bytes(client, src, time_left)
+                cache_key = sha256(data).hexdigest() if data else ""
+                description = self._alt_cache.get(cache_key)
+                payload = None
+                if data and not description:
+                    with contextlib.suppress(FetchUrlError):  # 这一张转不了就跳过
+                        _, payload = await self._prepare_vlm_image(data)
                 time_left -= time.monotonic() - started
-                if data is None:
-                    continue
-                cache_key = sha256(data).hexdigest()
-                cached = self._alt_cache.get(cache_key)
-                if cached:
-                    descriptions[src] = cached
-                    continue
-                payload = await asyncio.to_thread(
-                    _prepare_vlm_image_blocking,
-                    data,
-                    self._alt_min_dimension,
-                    convert_format=self._alt_image_convert_format,
-                    target_image_size=self._alt_image_target_size,
-                    max_dimension=self._alt_image_max_dimension,
-                    max_quality=self._alt_image_max_quality,
-                    min_quality=self._alt_image_min_quality,
-                    animated_policy=self._alt_image_animated_policy,
-                    max_animation_frames=self._alt_image_max_animation_frames,
-                )
-                if payload is None:
-                    continue
-                description = await self._describe_image_with_vlm(payload)
-                if not description:
-                    # 单次调用失败大概率是模型故障，本次抓取不再继续尝试
-                    break
-                self._alt_cache.put(cache_key, description)
-                descriptions[src] = description
+                if payload:
+                    description = await self._describe_image_with_vlm(payload)
+                    if not description:
+                        # 单次调用失败大概率是模型故障，本次抓取不再继续尝试
+                        break
+                    self._alt_cache.put(cache_key, description)
+                if description:
+                    descriptions[src] = description
 
         if not descriptions:
             return markdown, 0
 
         def replace(match: re.Match[str]) -> str:
-            src = urljoin(base_url, match.group("src"))
+            src = _join_url(base_url, match.group("src"))
             description = descriptions.get(src)
             if not description:
                 return match.group(0)
@@ -2884,7 +2305,7 @@ class FetchUrlPlugin(MaiBotPlugin):
             nickname=nickname,
             personality=personality,
             reply_style=reply_style,
-            url=url,
+            url=_clip(url, _MAX_URL_CHARS),
             total=len(text),
             max_length=self._max_content_length,
             focus_section=focus_section,
@@ -2931,17 +2352,16 @@ class FetchUrlPlugin(MaiBotPlugin):
                 return_image=bool(return_image),
             )
         except FetchUrlError as exc:
-            return {"success": False, "content": f"抓取失败：{exc}"}
+            reason = str(exc)
         except httpx.HTTPStatusError as exc:
-            return {
-                "success": False,
-                "content": f"抓取失败：目标服务器返回 HTTP {exc.response.status_code}（{url}）",
-            }
+            reason = f"目标服务器返回 HTTP {exc.response.status_code}（{url}）"
         except (httpx.TimeoutException, TimeoutError):  # 后者是整个抓取超过总时限
-            return {"success": False, "content": f"抓取失败：请求超时（{url}）"}
+            reason = f"请求超时（{url}）"
         except Exception as exc:
-            self.ctx.logger.error("fetch_url 执行异常：url=%s, error=%s", url, _format_exception(exc))
-            return {"success": False, "content": f"抓取失败：{_format_exception(exc)}"}
+            reason = _format_exception(exc)
+            self.ctx.logger.error("fetch_url 执行异常：url=%s, error=%s", url, reason)
+        # 异常文字里可能有对方发来的内容（如不合法的状态行、重定向到的域名），同样截断
+        return {"success": False, "content": f"抓取失败：{_clip(reason, _MAX_URL_CHARS)}"}
 
     @Tool(
         "fetch_url",
@@ -3112,6 +2532,10 @@ class FetchUrlPlugin(MaiBotPlugin):
         """fetch_url 的主流程。"""
         if not url:
             raise FetchUrlError("缺少必要参数 url")
+        # 与浏览器一样，“?” 与 “#” 之前的反斜杠当作斜杠。否则 http://a\@b/ 的主机各家看法不同：为 b 配的
+        # Cookie 会随这个地址交给 jina，而它看到的主机是 a
+        address_end = re.search(r"[?#]|$", url).start()
+        url = url[:address_end].replace("\\", "/") + url[address_end:]
         parsed = urlparse(url)
         if parsed.scheme not in {"http", "https"}:
             raise FetchUrlError("仅支持 http/https 协议的 URL")
@@ -3173,17 +2597,18 @@ class FetchUrlPlugin(MaiBotPlugin):
 
             markdown, provider, final_url, metadata = await self._fetch_text_content(client, url, probe)
 
-        self._store_fetch_cache(
-            cache_key,
-            {
-                "kind": "text",
-                "markdown": markdown,
-                "provider": provider,
-                "final_url": final_url,
-                "metadata": metadata,
-                "content_type": metadata.get("content_type", ""),
-            },
-        )
+        if "error" not in probe:  # 直接抓取失败、由 jina 顶上的结果不缓存：下次再试原地址
+            self._store_fetch_cache(
+                cache_key,
+                {
+                    "kind": "text",
+                    "markdown": markdown,
+                    "provider": provider,
+                    "final_url": final_url,
+                    "metadata": metadata,
+                    "content_type": metadata.get("content_type", ""),
+                },
+            )
         return await self._build_text_result(
             markdown=markdown,
             provider=provider,
@@ -3213,9 +2638,12 @@ class FetchUrlPlugin(MaiBotPlugin):
 
         if self._jina_enabled:
             try:
-                markdown = await self._fetch_via_jina(url)
+                markdown, note = await self._fetch_via_jina(url)
                 if markdown.strip():
-                    metadata.update(_metadata_from_markdown(markdown))
+                    if title := _MD_TITLE_RE.search(markdown):
+                        metadata["title"] = title.group(1).strip()
+                    if note:
+                        metadata["note"] = note
                     return markdown.strip(), "jina", probe["final_url"], metadata
                 raise FetchUrlError("jina 返回了空内容")
             except FetchUrlError as exc:
@@ -3232,17 +2660,14 @@ class FetchUrlPlugin(MaiBotPlugin):
         time_left = self._direct_deadline() - probe.get("elapsed", 0.0)
 
         if is_pdf:
-            pdf_probe = await self._probe_url_force_text(
-                client, url, limit=self._max_download_size, deadline=time_left
-            )
-            pdf_bytes = pdf_probe["data"]
-            final_url = pdf_probe["final_url"]
-            markdown, pdf_metadata = await asyncio.to_thread(_pdf_to_markdown_blocking, pdf_bytes)
+            pdf_probe = await self._download_body(client, url, deadline=time_left, is_pdf=True)
+            answer, body = await self._run_child("pdf", pdf_probe["data"])
+            markdown, pdf_metadata = self._text_from_child(answer, body)
             metadata.update(pdf_metadata)
-            return markdown, "pypdf", final_url, metadata
+            return markdown, "pypdf", pdf_probe["final_url"], metadata
 
         if probe["kind"] == "text":
-            markdown, content_metadata = await asyncio.to_thread(self._convert_page, probe)
+            markdown, content_metadata = await self._page_to_markdown(probe)
             metadata.update(content_metadata)
             return markdown, "markdownify", probe["final_url"], metadata
 
@@ -3259,25 +2684,19 @@ class FetchUrlPlugin(MaiBotPlugin):
         from_cache: bool = False,
     ) -> dict[str, Any]:
         """图片路径：转码 / 压缩后通过 content_items 回传。"""
-        page_metadata = dict(metadata or {})
-        page_metadata.setdefault("content_type", probe.get("content_type", "image/*"))
-        try:
-            info = await asyncio.to_thread(
-                _normalize_inbound_image_blocking,
-                probe["data"],
-                acceptable_formats=self._acceptable_formats,
-                convert_format=self._convert_format,
-                max_image_size=self._max_image_size,
-                max_dimension=self._max_dimension,
-                quality_start=self._quality_start,
-                quality_floor=self._quality_floor,
-            )
-        except FetchUrlError:
-            raise
-        except Exception as exc:
-            raise FetchUrlError(f"图片解析失败，可能不是有效的图片文件（{_format_exception(exc)}）") from exc
+        info, encoded = await self._run_child(
+            "inbound_image",
+            probe["data"],
+            acceptable_formats=sorted(self._acceptable_formats),
+            convert_format=self._convert_format,
+            max_image_size=self._max_image_size,
+            max_dimension=self._max_dimension,
+            quality_start=self._quality_start,
+            quality_floor=self._quality_floor,
+        )
+        image_bytes = encoded if info["converted"] else probe["data"]
 
-        digest = sha256(info["data"]).hexdigest()[:8]
+        digest = sha256(image_bytes).hexdigest()[:8]
         notes: list[str] = []
         if info["converted"]:
             notes.append(f"已从 {info['original_format']} 转换为 {info['format']}")
@@ -3286,8 +2705,8 @@ class FetchUrlPlugin(MaiBotPlugin):
         if info["downscaled"]:
             notes.append("已缩小尺寸")
         note_text = f"（{'，'.join(notes)}）" if notes else ""
-        meta_lines = _format_metadata_notice_lines(
-            page_metadata,
+        page_metadata, meta_lines = _page_notice(
+            {"content_type": probe.get("content_type", "image/*"), **(metadata or {})},
             requested_url=url,
             final_url=probe["final_url"],
             provider="image",
@@ -3296,7 +2715,7 @@ class FetchUrlPlugin(MaiBotPlugin):
 
         content = "已获取图片：\n" + "\n".join(meta_lines) + (
             f"\n格式 {info['format']}，尺寸 {info['width']}x{info['height']}，"
-            f"大小 {len(info['data'])} 字节{note_text}。图片内容见对应的媒体消息。"
+            f"大小 {len(image_bytes)} 字节{note_text}。图片内容见对应的媒体消息。"
         )
         return {
             "success": True,
@@ -3307,7 +2726,7 @@ class FetchUrlPlugin(MaiBotPlugin):
             "content_items": [
                 {
                     "content_type": "image",
-                    "data": b64encode(info["data"]).decode("ascii"),
+                    "data": b64encode(image_bytes).decode("ascii"),
                     "mime_type": f"image/{info['format']}",
                     "name": f"fetch_{digest}.{info['format']}",
                     "description": f"通过 fetch_url 抓取的图片：{url}",
@@ -3316,7 +2735,7 @@ class FetchUrlPlugin(MaiBotPlugin):
                         "final_url": probe["final_url"],
                         "original_format": info["original_format"],
                         "original_size": info["original_size"],
-                        "output_size": len(info["data"]),
+                        "output_size": len(image_bytes),
                         "width": info["width"],
                         "height": info["height"],
                         "converted": info["converted"],
@@ -3335,59 +2754,38 @@ class FetchUrlPlugin(MaiBotPlugin):
         from_cache: bool = False,
     ) -> dict[str, Any]:
         """API 图片默认路径：经 alt_text 管道 + VLM 生成文字描述；失败则 metadata_only。"""
-        page_metadata = dict(metadata or {})
-        page_metadata.setdefault("content_type", probe.get("content_type", "image/*"))
         final_url = str(probe.get("final_url") or url)
         data = probe["data"]
-        meta_lines = _format_metadata_notice_lines(
-            page_metadata,
+        page_metadata, meta_lines = _page_notice(
+            {"content_type": probe.get("content_type", "image/*"), **(metadata or {})},
             requested_url=url,
             final_url=final_url,
             provider="image",
             from_cache=from_cache,
         )
 
-        width = height = None
-        fmt_hint = ""
-        try:
-            with Image.open(BytesIO(data)) as image:  # 尺寸与格式来自文件头，不解码
-                width, height = image.size
-                fmt_hint = _normalize_image_format(image.format or "")
-        except Exception:
-            width = height = None
-
+        source: dict[str, Any] = {}  # 原图的尺寸与格式
         description = ""
-        skip_reason = ""
-        if self._alt_cache is None:
-            skip_reason = "描述缓存未初始化"
-        elif not await self._check_vlm_available():
-            skip_reason = "VLM 模型不可用"
-        else:
-            cache_key = sha256(data).hexdigest()
-            cached = self._alt_cache.get(cache_key)
-            if cached:
+        cache_key = sha256(data).hexdigest()
+        try:
+            if self._alt_cache is None:
+                skip_reason = "描述缓存未初始化"
+                source, _ = await self._run_child("image_info", data)
+            elif not await self._check_vlm_available():
+                skip_reason = "VLM 模型不可用"
+                source, _ = await self._run_child("image_info", data)
+            elif cached := self._alt_cache.get(cache_key):
                 description = cached
             else:
-                payload = await asyncio.to_thread(
-                    _prepare_vlm_image_blocking,
-                    data,
-                    self._alt_min_dimension,
-                    convert_format=self._alt_image_convert_format,
-                    target_image_size=self._alt_image_target_size,
-                    max_dimension=self._alt_image_max_dimension,
-                    max_quality=self._alt_image_max_quality,
-                    min_quality=self._alt_image_min_quality,
-                    animated_policy=self._alt_image_animated_policy,
-                    max_animation_frames=self._alt_image_max_animation_frames,
-                )
+                source, payload = await self._prepare_vlm_image(data)
                 if payload is None:
-                    skip_reason = "图片无法用于 VLM 描述（无效或尺寸过小）"
+                    skip_reason = "图片尺寸过小"
+                elif description := await self._describe_image_with_vlm(payload):
+                    self._alt_cache.put(cache_key, description)
                 else:
-                    description = await self._describe_image_with_vlm(payload)
-                    if description:
-                        self._alt_cache.put(cache_key, description)
-                    else:
-                        skip_reason = "VLM 图片描述失败"
+                    skip_reason = "VLM 图片描述失败"
+        except FetchUrlError as exc:  # 图片无效，或转换超出上限
+            skip_reason = str(exc)
 
         if description:
             notice = "【fetch_url】\n" + "\n".join(meta_lines) + "\n已生成图片文字描述（未回传原始图片）。"
@@ -3401,14 +2799,14 @@ class FetchUrlPlugin(MaiBotPlugin):
                 "provider": "image",
             }
 
-        dim_text = f"{width}x{height}" if width and height else "未知"
-        fmt_text = fmt_hint or "未知"
+        dim_text = f"{source['width']}x{source['height']}" if source else "未知"
+        fmt_text = source.get("format") or "未知"
         size_text = f"{len(data)} 字节"
         notice_lines = [
             "【fetch_url】",
             *meta_lines,
             f"格式 {fmt_text}，尺寸 {dim_text}，大小 {size_text}。",
-            f"未回传原始图片；文字描述未生成（{skip_reason or '未知原因'}）。",
+            f"未回传原始图片；文字描述未生成（{skip_reason}）。",
         ]
         return {
             "success": True,
@@ -3436,23 +2834,23 @@ class FetchUrlPlugin(MaiBotPlugin):
         from_cache: bool = False,
     ) -> dict[str, Any]:
         """文本路径：窗口切片 + VLM alt 替换 + 超长总结 / 截断。"""
-        page_metadata = dict(metadata or {})
+        metadata = dict(metadata or {})
         if content_type:
-            page_metadata.setdefault("content_type", content_type)
+            metadata.setdefault("content_type", content_type)
+        page_metadata, meta_lines = _page_notice(
+            metadata,
+            requested_url=url,
+            final_url=final_url,
+            content_type=metadata.get("content_type", ""),
+            provider=provider,
+            from_cache=from_cache,
+        )
         total_chars = len(markdown)
         start = max(0, min(start_char, total_chars))
         end = total_chars if end_char < 0 else max(start, min(end_char, total_chars))
         window = markdown[start:end]
 
         if not window:
-            meta_lines = _format_metadata_notice_lines(
-                page_metadata,
-                requested_url=url,
-                final_url=final_url,
-                content_type=page_metadata.get("content_type", content_type),
-                provider=provider,
-                from_cache=from_cache,
-            )
             return {
                 "success": True,
                 "content": (
@@ -3473,14 +2871,6 @@ class FetchUrlPlugin(MaiBotPlugin):
         # 注意：VLM alt 替换会改变文本长度，因此截断 / 总结的决策一律基于原始窗口
         # （original markdown 坐标），alt 替换只作用于最终要展示的 body，避免上报的
         # [start, end) 范围与续读偏移量因长度变化而错位。
-        meta_lines = _format_metadata_notice_lines(
-            page_metadata,
-            requested_url=url,
-            final_url=final_url,
-            content_type=page_metadata.get("content_type", content_type),
-            provider=provider,
-            from_cache=from_cache,
-        )
         notice_lines = ["【fetch_url】", *meta_lines, f"文档总长 {total_chars} 字符；本次窗口 [{start}, {end})。"]
         processed = "full"
         described_count = 0
