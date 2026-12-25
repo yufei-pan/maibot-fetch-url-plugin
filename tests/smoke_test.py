@@ -1511,6 +1511,73 @@ async def _watched(coro) -> SimpleNamespace:
     return SimpleNamespace(result=result, stall=worst[0], elapsed=elapsed, grown=grown)
 
 
+def _describing(instance, tmp_dir: Path, max_images: int) -> None:
+    """打开图片描述；视觉模型是假的。"""
+
+    async def available() -> bool:
+        return True
+
+    async def describe(_payload: dict) -> str:
+        return "红色方块"
+
+    instance._alt_max_images = max_images
+    instance._alt_cache = fetch_plugin.AltTextCache(tmp_dir / "alt.json", 8)
+    instance._check_vlm_available = available  # type: ignore[method-assign]
+    instance._describe_image_with_vlm = describe  # type: ignore[method-assign]
+
+
+def test_picture_links_are_joined_once_each(tmp_dir: Path) -> None:
+    """R1-5：页面地址有 6 万字符、正文有 7000 行图片：每个链接只拼一次，最多拼到排序用得上的张数。"""
+
+    async def run() -> None:
+        instance = _direct_plugin()
+        _describing(instance, tmp_dir, 3)
+        base = "http://drip.test/" + "u" * 60_000 + "/"
+        markdown = "![p](i0.png)\n" + "".join(f"![p](i{number}.png)\n" for number in range(7000))
+        joins: list[str] = []
+        join = fetch_plugin._join_url
+        with _patched("_join_url", lambda base_url, link: joins.append(link) or join(base_url, link)):
+            async with _fake_net({}):  # 图片地址都解析不出来
+                watched = await _watched(instance._apply_vlm_alt_text(markdown, base))
+        assert watched.result == (markdown, 0)
+        assert joins == [f"i{number}.png" for number in range(50)], len(joins)
+        assert watched.stall < 0.5 and watched.grown < 100, (watched.stall, watched.grown)
+        print(f"ok: picture links are joined once each (stall {watched.stall:.2f}s, +{watched.grown:.0f} MB)")
+
+    asyncio.run(run())
+
+
+def test_one_bad_picture_link_does_not_fail_the_page(tmp_dir: Path) -> None:
+    """R1-4：开着图片描述时页面里有一张 PNG、一张 SVG、一个 https://[host]/a.png：页面照常，PNG 得到描述。"""
+    html = (
+        '<p>正文</p><img src="/a.png" alt="one"><img src="/b.svg" alt="two">'
+        '<img src="https://[host]/a.png" alt="three"><img src="a.png" alt="again">'
+    )
+
+    def respond(path, headers):
+        if path == "/a.png":
+            return 200, {"Content-Type": "image/png"}, _png(200, 200)
+        if path == "/b.svg":
+            return 200, {"Content-Type": "image/svg+xml"}, b"<svg xmlns='http://www.w3.org/2000/svg'/>"
+        return 200, {"Content-Type": "text/html; charset=utf-8"}, html.encode()
+
+    async def run() -> None:
+        server, port, hits = await _serve(respond)
+        instance = _direct_plugin()
+        _describing(instance, tmp_dir, 5)
+        async with _fake_net({"pics.test": [_PUBLIC]}):
+            out = await _fetch(instance, f"http://pics.test:{port}/p")
+        server.close()
+        content = out["content"]
+        assert out["success"] and "正文" in content, content[:300]
+        assert content.count("![红色方块 ") == 2 and "![two " in content and "![three " in content, content
+        assert "已用视觉模型为 1 张图片生成描述" in content, content
+        assert {path for path, _ in hits} == {"/p", "/a.png", "/b.svg"}
+
+    asyncio.run(run())
+    print("ok: a bad picture link leaves the rest of the page and its pictures alone")
+
+
 def test_hostile_markdown_line_is_not_quadratic() -> None:
     async def run() -> None:
         instance = _direct_plugin()

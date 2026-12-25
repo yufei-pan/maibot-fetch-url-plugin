@@ -2172,11 +2172,11 @@ class FetchUrlPlugin(MaiBotPlugin):
         self, client: httpx.AsyncClient, url: str, deadline: float
     ) -> bytes | None:
         """下载单张图片字节（带大小上限与时限），失败返回 None。"""
-        headers: dict[str, str] = {}
-        cookie_header = self._cookie_header_for(url)
-        if cookie_header:
-            headers["Cookie"] = cookie_header
         try:
+            headers: dict[str, str] = {}
+            cookie_header = self._cookie_header_for(url)  # 网页里写的地址可能连 urlparse 都过不了
+            if cookie_header:
+                headers["Cookie"] = cookie_header
             async with asyncio.timeout(deadline), client.stream("GET", url, headers=headers) as response:
                 response.raise_for_status()
                 return await _read_whole(response.aiter_bytes(), self._max_download_size, "图片")
@@ -2255,7 +2255,6 @@ class FetchUrlPlugin(MaiBotPlugin):
 
     async def _rank_image_candidates(self, client: httpx.AsyncClient, srcs: list[str]) -> list[str]:
         """通过并发 HEAD 请求按 Content-Length 从大到小排序候选图片。"""
-        candidates = srcs[:_ALT_TEXT_HEAD_CANDIDATE_LIMIT]
         semaphore = asyncio.Semaphore(_ALT_TEXT_HEAD_CONCURRENCY)
         deadline = asyncio.get_running_loop().time() + self._direct_deadline()  # 整轮排序共用
 
@@ -2269,7 +2268,7 @@ class FetchUrlPlugin(MaiBotPlugin):
                 except Exception:
                     return src, None
 
-        results = await asyncio.gather(*(head_size(src) for src in candidates))
+        results = await asyncio.gather(*(head_size(src) for src in srcs))
         ranked = sorted(results, key=lambda item: (item[1] is None, -(item[1] or 0)))
         return [src for src, _ in ranked]
 
@@ -2291,19 +2290,23 @@ class FetchUrlPlugin(MaiBotPlugin):
         if not await self._check_vlm_available():
             return markdown, 0
 
-        seen: set[str] = set()
-        ordered_srcs: list[str] = []
+        # 页面地址由对方决定，可能有几万字符，拼一次就占这么多：每种链接写法只拼一次，够排序的张数就停
+        joined: dict[str, str] = {}  # 正文里写的链接 → 拼好的地址（不是 http 的记空串）
+        wanted: dict[str, str] = {}  # 候选地址，相同的只留一份
         for match in matches:
-            src = _join_url(base_url, match.group("src"))
-            if src.startswith(("http://", "https://")) and src not in seen:
-                seen.add(src)
-                ordered_srcs.append(src)
-        if not ordered_srcs:
+            link = match.group("src")
+            if link in joined:
+                continue
+            src = _join_url(base_url, link)
+            joined[link] = wanted.setdefault(src, src) if src.startswith(("http://", "https://")) else ""
+            if len(wanted) == _ALT_TEXT_HEAD_CANDIDATE_LIMIT:
+                break
+        if not wanted:
             return markdown, 0
 
         descriptions: dict[str, str] = {}
         async with self._build_client() as client:
-            ranked_srcs = await self._rank_image_candidates(client, ordered_srcs)
+            ranked_srcs = await self._rank_image_candidates(client, list(wanted))
             time_left = self._direct_deadline()  # 各张图片的下载与转码共用（VLM 调用的时间不计）
             for src in ranked_srcs:
                 if len(descriptions) >= self._alt_max_images or time_left <= 0:
@@ -2330,8 +2333,7 @@ class FetchUrlPlugin(MaiBotPlugin):
             return markdown, 0
 
         def replace(match: re.Match[str]) -> str:
-            src = _join_url(base_url, match.group("src"))
-            description = descriptions.get(src)
+            description = descriptions.get(joined.get(match.group("src"), ""))
             if not description:
                 return match.group(0)
             title = match.group("title") or ""
