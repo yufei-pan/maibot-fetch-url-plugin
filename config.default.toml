@@ -19,7 +19,7 @@ config_version = "1.9.0"
 proxy = ""
 # 抓取时使用的 User-Agent（留空则使用内置 Chrome 风格 UA）
 # user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-# 单次下载的最大字节数（默认 64 MB），超过即中止并报错；网页 / 文本正文另有 4 MB 上限
+# 单次下载的最大字节数（默认 64 MB），超过即中止并报错；网页 / 文本正文超过 4 MB 时只取开头
 # max_download_size = 67108864
 # 是否允许抓取内网 / 环回 / 保留地址。默认关闭（SSRF 防护），仅在确有需要时开启
 # allow_private_networks = false
@@ -45,7 +45,7 @@ cookies = ""
 # enabled = true
 # jina.ai API Key（可选）。不填也能用但有更严格的频率限制。请勿提交到版本库
 api_key = ""
-# jina.ai 请求超时时间（秒）。超时视为提供方故障，自动回退到本地 markdownify 抓取
+# jina.ai 整次请求的时限（秒）。超时视为提供方故障，自动回退到本地 markdownify 抓取
 # timeout = 30.0
 # jina.ai 渲染引擎（X-Engine 头），browser 渲染质量最好；留空表示由 jina 自动选择
 # engine = "browser"
@@ -132,5 +132,5 @@ api_key = ""
 # 目标格式为 jpeg（无法承载动画）时 keep_animated 自动退化为首帧
 # animated_policy = "keep_animated"
 # 保留动画时的帧数上限，超过则退化为首帧静态图；0 表示不限制
-# （各帧像素合计超过约 8900 万时同样只取首帧，与本项无关）
+# （转码超过 15 秒时同样只取首帧，与本项无关）
 # max_animation_frames = 512

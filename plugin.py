@@ -984,7 +984,7 @@ class FetchSectionConfig(PluginConfigBase):
     max_download_size: int | None = Field(
         default=None,
         json_schema_extra={"placeholder": str(DEFAULT_FETCH_MAX_DOWNLOAD_SIZE)},
-        description="单次下载的最大字节数（默认 64 MB），超过即中止并报错。网页 / 文本正文另有 4 MB 上限。",
+        description="单次下载的最大字节数（默认 64 MB），超过即中止并报错。网页 / 文本正文超过 4 MB 时只取开头。",
     )
     allow_private_networks: bool | None = Field(
         default=None,
@@ -1023,7 +1023,7 @@ class JinaSectionConfig(PluginConfigBase):
     timeout: float | None = Field(
         default=None,
         json_schema_extra={"placeholder": "30.0"},
-        description="jina.ai 请求超时时间（秒）。超时视为提供方故障，自动回退到本地 markdownify 抓取。",
+        description="jina.ai 整次请求的时限（秒）。超时视为提供方故障，自动回退到本地 markdownify 抓取。",
     )
     engine: str | None = Field(
         default=None,
@@ -2729,6 +2729,8 @@ class FetchUrlPlugin(MaiBotPlugin):
                 notes.append(f"压缩质量 {info['quality']}")
         if info["downscaled"]:
             notes.append("已缩小尺寸")
+        if info["animated"] and not info["animation_preserved"]:
+            notes.append("动图只取了首帧")
         note_text = f"（{'，'.join(notes)}）" if notes else ""
         page_metadata, meta_lines = _page_notice(
             {"content_type": probe.get("content_type", "image/*"), **(metadata or {})},

@@ -1968,6 +1968,7 @@ def test_hostile_content_is_contained() -> None:
             assert result["success"], (name, result["content"][:300])
             info = result["content_items"][0]["metadata"]
             assert (info["width"], info["height"]) == size and not info["animation_preserved"], (name, info)
+            assert ("动图只取了首帧" in result["content"]) == ("frames" in name), (name, result["content"][:300])
         assert watched.stall < 0.5, f"事件循环被卡住 {watched.stall:.2f}s"
         assert watched.grown < 100, f"插件进程多占 {watched.grown:.0f} MB"
         assert watched.elapsed < fetch_plugin._CHILD_WALL_SECONDS, watched.elapsed

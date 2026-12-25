@@ -430,8 +430,12 @@ def inbound_image(
     并遵守 ``max_dimension`` 预缩放。
     """
     image = _open_image(data)
-    source = {"original_format": _normalize_image_format(image.format) or "unknown", "original_size": len(data)}
     animated = _has_second_frame(data)
+    source = {
+        "original_format": _normalize_image_format(image.format) or "unknown",
+        "original_size": len(data),
+        "animated": animated,
+    }
     oversized = max(image.size) > max_dimension
     if source["original_format"] in acceptable_formats and len(data) <= max_image_size and not oversized:
         return {

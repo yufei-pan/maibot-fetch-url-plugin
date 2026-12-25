@@ -23,16 +23,35 @@
 | PDF       | jina Reader 转 Markdown；jina 不可用时回退 pypdf 本地提取文本      |
 | HTML / 文本 | jina Reader（默认）或本地 markdownify            |
 
-开启 jina 时，直接访问目标失败（HTTP 错误、超时、连接失败）也会改用 jina 抓取；被内网拦截的地址不会交给 jina。
+开启 jina 时，直接访问目标失败（HTTP 错误、超时、连接失败）也会改用 jina 抓取，这样得到的结果不进缓存；被内网拦截的地址不会交给 jina。已经知道是图片、但下载没完成的，直接报告下载失败。
 
-### 内网拦截与资源上限
+### 内网拦截
 
-- **内网拦截**：每一跳（含重定向与网页内嵌图）只解析一次域名，全部结果须为公网地址，并直接连接核验过的地址，证书仍按域名校验。同一域名有多个地址时逐个尝试，IPv4 在前。经代理（`fetch.proxy` 或 `HTTP(S)_PROXY`）时域名由代理解析，这里只能在发出前按本机解析结果检查一次
-- **时限**：一次直接抓取（含重定向与整个正文）最长 30 秒（`fetch.timeout` 的 2 倍，最多 45 秒）
-- **大小**：网页 / 文本 / jina 正文 4 MB；图片与 PDF 为 `fetch.max_download_size`（默认 64 MB）；抓取缓存总量 128 MB
-- **图片**：超过约 8900 万像素拒绝；动图各帧像素合计超过时只取首帧（原样回传的图片不受影响）
-- **HTML 转换**：超过 15 秒或嵌套过深时返回纯文本
+每一跳（含重定向与网页内嵌图）只解析一次域名，全部结果须为公网地址，并直接连接核验过的地址，证书仍按域名校验。同一域名有多个地址时逐个尝试，IPv4 在前。
 
+经代理（`fetch.proxy` 或 `HTTP(S)_PROXY`）时，域名由代理自己解析：这里只能在发出前按本机解析结果检查一次，代理实际连到哪里由代理决定。
+
+### 恶意内容与上限
+
+网址谁都能发，内容由网页的主人决定。下载来的网页、PDF 与图片不在插件进程里解析：每次转换启动一个子进程（`convert_child.py`，约 0.1 秒），由操作系统限制它的时间和内存，全插件同时最多两个。再怪的内容最多让这一次抓取失败，不影响机器人和其他插件。
+
+碰到上限时尽量给出有用的结果，并在返回内容里说明（文本是一行「注意：……」，API 的 `metadata.note` 是同一句）：
+
+| 上限 | 数值 | 超过时 |
+| --- | --- | --- |
+| 网页 / 文本 / jina 正文 | 4 MB | 只取开头 |
+| 图片、PDF | `fetch.max_download_size`（默认 64 MB） | 报错 |
+| 一次直接抓取（含重定向与整个正文） | `fetch.timeout` 的 2 倍，最多 45 秒（默认 30 秒） | 报错；开启 jina 且不是图片时改用 jina |
+| jina | `jina.timeout`（默认 30 秒，整次请求） | 改用本地抓取 |
+| 转换 | 15 秒 | 网页给纯文本，PDF 给已读完的页，动图给首帧 |
+| 转换后的正文 | 约 419 万字符 | 只取开头 |
+| 转换子进程 | 30 秒 CPU、1.5 GB 内存、连排队 45 秒 | 报错「页面转换超出上限」 |
+| 标题、摘要、发布时间、内容类型 / 网址 | 300 / 2000 字符 | 截断 |
+| 抓取缓存 | 128 MB | 淘汰最久未用的 |
+
+- 普通内容离上限很远：1 MB 的文章转换约 1 秒，1.08 亿像素的手机照片约 3 秒。
+- 只向服务器要 gzip 与 deflate；套了多层压缩的响应会被拒绝，重定向自带的正文直接丢弃。
+- Windows 没有对应的系统接口，子进程只受 15 秒与 45 秒两个时限约束；macOS 不支持其中的内存上限。
 
 ### 直接抓取图片（入站 content_items）
 
@@ -71,7 +90,7 @@
    cd <MaiBot 根目录>/plugins
    git clone https://github.com/yufei-pan/maibot-fetch-url-plugin.git
   ```
-2. 重启 MaiBot（依赖 `httpx`、`markdownify`、`beautifulsoup4`、`pillow` 会按 `_manifest.json` 声明自动安装）
+2. 重启 MaiBot（依赖 `httpx`、`markdownify`、`beautifulsoup4`、`pillow`、`pypdf` 会按 `_manifest.json` 声明自动安装）
 3. 在 WebUI 插件管理中确认插件已加载并启用
 
 ## 配置
@@ -89,7 +108,7 @@
 | `fetch.allow_private_networks`           | false             | 是否允许抓取内网地址（SSRF 防护）            |
 | `jina.enabled`                           | true              | 优先使用 jina Reader               |
 | `jina.api_key`                           | （空）               | jina API Key（可选，不填有频率限制）       |
-| `jina.timeout`                           | 30                | jina 超时（秒），超时回退本地抓取            |
+| `jina.timeout`                           | 30                | jina 整次请求的时限（秒），超时回退本地抓取      |
 | `jina.engine`                            | browser           | jina 渲染引擎（质量最好）                |
 | `image.acceptable_formats`               | jpeg/png/gif/webp | 可原样回传的格式（须同时 ≤ max_image_size）   |
 | `image.convert_format`                   | webp              | 预处理编码目标格式                         |
@@ -168,6 +187,8 @@ API **不会**向 Maisaka 上下文追加内容；调用方只使用返回值。
 - Host 级调用失败可能返回 `{success: False, error: ...}`，不含 `content`；
 - 抓取处理函数的软失败返回 `{success: False, content: "抓取失败：…"}`。
 
+内容被截短或没能完整转换时，`metadata.note` 里有一句说明；没有这个键表示内容完整。
+
 API 对单张图片的文字描述会调用 VLM，不受 `alt_text.max_images` 限制；该配置只控制网页内嵌图片的 alt 文本替换数量。
 
 ## Lunagentic Research Swarm（可选集成）
@@ -184,7 +205,7 @@ API 对单张图片的文字描述会调用 VLM，不受 `alt_text.max_images` �
 ## 测试
 
 ```bash
-# 离线冒烟测试（不需要 MaiBot Host；网络测试只用本机 127.0.0.1 / 127.0.0.2，需要 Linux）
+# 离线冒烟测试（不需要 MaiBot Host；网络测试只用本机 127.0.0.1 / 127.0.0.2，需要 Linux；约 1 分钟）
 # TLS 测试另需 trustme，未安装时跳过
 cd maibot-fetch-url-plugin
 PYTHONPATH=<maibot-plugin-sdk 路径> python tests/smoke_test.py
@@ -196,6 +217,8 @@ PYTHONPATH=<maibot-plugin-sdk 路径> python tests/smoke_test.py
 ## 常见问题
 
 - **抓取内网地址被拦截**：默认开启 SSRF 防护，确有需要时打开 `fetch.allow_private_networks`
+- **返回的是纯文本，没有链接和格式**：页面太大或结构异常，15 秒内没能转成 Markdown，见「恶意内容与上限」
+- **提示「转换子进程没有就绪」**：括号里是原因，多半是缺少某个依赖
 - **PDF 抓取失败**：优先确认 `jina.enabled = true` 且 jina 可达；jina 不可用时插件会尝试 pypdf 本地提取（扫描件 / 图片型 PDF 仍可能需要 jina）
 - **图片描述没有生效**：确认 Host 已配置 `vlm` 模型任务（与麦麦收图识别共用），且 `alt_text.max_images > 0`
 - **总结质量不佳**：可调整 `llm.model`（如换成 `replyer`）或自定义 `llm.summarize_prompt_template`
