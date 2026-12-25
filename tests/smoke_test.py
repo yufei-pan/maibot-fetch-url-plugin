@@ -1496,7 +1496,7 @@ def test_hostile_markdown_line_is_not_quadratic() -> None:
                     start_char=0, end_char=-1, on_exceed="summarize", summary_focus="",
                 )
             )
-            assert watched.stall < 1.0, f"{unit!r}: {watched.stall:.2f}s"
+            assert watched.stall < 1.0, f"{unit[:9]!r}: {watched.stall:.2f}s"
 
     asyncio.run(run())
     # 正常写法照旧匹配
@@ -2002,8 +2002,10 @@ def test_killed_child_is_an_error_and_not_cached() -> None:
             for name, (child_limits, wall) in cases.items():
                 instance = _direct_plugin()
                 instance._fetch_cache = fetch_plugin.FetchResultCache(8, 600)
+                started = time.monotonic()
                 with _patched("_CHILD_LIMITS", child_limits), _patched("_CHILD_WALL_SECONDS", wall):
                     result = await _fetch(instance, f"http://evil.test:{port}/slow")
+                assert time.monotonic() - started < 20, name
                 assert not result["success"], (name, result["content"][:300])
                 assert "页面转换超出上限" in result["content"] or name.startswith("memory"), result["content"][:300]
                 assert not instance._fetch_cache._entries and not children(), (name, children())
@@ -2047,16 +2049,18 @@ def test_child_that_cannot_start_or_talks_too_much(tmp_dir: Path) -> None:
             "print('ImportError: no bs4')": "没有就绪（ImportError: no bs4）",
             "raise SystemExit(3)": "没有就绪（退出码 3）",
             "import sys; print('ready', flush=True); sys.exit(1)": "页面转换超出上限",  # 不读输入就死掉
-            "print('ready', flush=True)\nwhile True: print('x' * 1000)": "页面转换超出上限",
+            "import sys; print('ready', flush=True); sys.stdin.buffer.read()\nwhile True: print('x' * 1000)": "页面转换超出上限",
         }
         for source, expected in cases.items():
             child.write_text(source)
+            started = time.monotonic()
             try:
                 convert()
             except fetch_plugin.FetchUrlError as exc:
                 assert expected in str(exc), (source, exc)
             else:
                 raise AssertionError(source)
+            assert time.monotonic() - started < 20, "应当按输出的字节数停下，而不是等到总时限"
         child.write_text(
             "import json, os, sys\nprint('ready', flush=True)\nsys.stdin.buffer.read()\nprint(json.dumps(dict(os.environ)))"
         )
