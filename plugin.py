@@ -2317,17 +2317,22 @@ class FetchUrlPlugin(MaiBotPlugin):
         if not await self._check_vlm_available():
             return markdown, 0
 
-        # 页面地址由对方决定，可能有几万字符，拼一次就占这么多：每种链接写法只拼一次，最多拼排序用得上的
-        # 那么多种（data: 不下载，不算）。按写法数：同一个地址可以有几千种写法
+        # 页面地址由对方决定，可能有几万字符，拼一次就占这么多：每种链接写法只拼一次，拼出的 http 链接够排序
+        # 用的张数就停。按链接数，不按地址数：同一个地址可以有几千种写法
         joined: dict[str, str] = {}  # 正文里写的链接 → 拼好的地址（不是 http 的记空串）
         wanted: dict[str, str] = {}  # 候选地址，相同的只留一份
+        links = 0  # 拼出 http 地址的链接数
         for match in matches:
             link = match.group("src")
-            if link in joined or link.startswith("data:"):
+            if link in joined:
                 continue
             src = _join_url(base_url, link)
-            joined[link] = wanted.setdefault(src, src) if src.startswith(("http://", "https://")) else ""
-            if len(joined) == _ALT_TEXT_HEAD_CANDIDATE_LIMIT:
+            if not src.startswith(("http://", "https://")):
+                joined[link] = ""
+                continue
+            joined[link] = wanted.setdefault(src, src)
+            links += 1
+            if links == _ALT_TEXT_HEAD_CANDIDATE_LIMIT:
                 break
         if not wanted:
             return markdown, 0

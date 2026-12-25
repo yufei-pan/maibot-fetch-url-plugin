@@ -1647,7 +1647,7 @@ def _describing(instance, tmp_dir: Path, max_images: int) -> None:
 def test_picture_links_are_joined_once_each(tmp_dir: Path) -> None:
     """R1-5：页面地址有 6 万字符、正文有 7000 行图片：每个链接只拼一次，最多拼到排序用得上的张数。
 
-    H1-2：同一个地址写成几千种样子也一样；data: 链接不下载，不占这个数。
+    H1-2：同一个地址写成几千种样子也一样；不是 http 的链接（data: 等）不下载，不占这个数。
     """
 
     async def run() -> None:
@@ -1672,7 +1672,7 @@ def test_picture_links_are_joined_once_each(tmp_dir: Path) -> None:
         with _patched("_join_url", lambda base_url, link: joins.append(link) or join(base_url, link)):
             async with _fake_net({}):
                 assert await instance._apply_vlm_alt_text(markdown, base) == (markdown, 0)
-        assert joins == spellings[:50], (len(joins), joins[:2])
+        assert joins[60:] == spellings[:50], (len(joins), joins[60:62])  # 前 60 个是 data:
 
     asyncio.run(run())
 

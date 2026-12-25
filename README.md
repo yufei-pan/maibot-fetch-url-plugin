@@ -78,7 +78,7 @@
 
 替换优先级：**VLM 描述 > jina 生成的 alt（需配置 `jina.api_key` 且开启 `with_generated_alt`）> 网页原始 alt**。
 
-- `max_images` 默认 **0**，即关闭。打开后取正文里前 50 个写法不同的图片链接（`data:` 不算），按 HEAD `Content-Length` 排序优先描述**最大**的几张（跳过最短边小于 `min_dimension` 的图标 / Logo）。同一张图多次出现时只在第一处写描述
+- `max_images` 默认 **0**，即关闭。打开后取正文里前 50 个写法不同的 http(s) 图片链接，按 HEAD `Content-Length` 排序优先描述**最大**的几张（跳过最短边小于 `min_dimension` 的图标 / Logo）。同一张图多次出现时只在第一处写描述
 - 关闭 VLM 时仍保留 jina / 原始 alt，并为前 50 张图的 alt 追加提示：`You can call fetch_url again to obtain this image.`（可再调 `fetch_url` 拉取原图）
 - 送入 VLM 前**始终**经体积估算单次压缩管道转码（由独立的 `[alt_text.image]` 配置，默认 WebP、目标 1 MB、最长边 2048 px）
 - 描述结果以图片内容 sha256 为键持久缓存在 `data/alt_text_cache.json`（LRU，默认 1024 条），重复抓取不再消耗 VLM 调用
