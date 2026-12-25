@@ -27,6 +27,7 @@ from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import tomllib
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
@@ -510,6 +511,18 @@ def test_only_ordinary_picture_formats_are_opened() -> None:
     print("ok: only ordinary picture formats are opened, never EPS")
 
 
+def test_pdf_text_and_scanned_pdf() -> None:
+    answer, body = _child("pdf", _pdf(2, 1))
+    assert body.decode() == "## 第 1 页\n\nab\n\n## 第 2 页\n\nab" and not answer["note"], (answer, body)
+    try:
+        _child("pdf", _pdf(1, 0))
+    except fetch_plugin.FetchUrlError as exc:
+        assert "扫描件" in str(exc), exc
+    else:
+        raise AssertionError("没有文字的 PDF 应报错")
+    print("ok: a PDF's text comes back page by page, a scanned one says why not")
+
+
 def test_vlm_prepare_always_compresses() -> None:
     data = _make_image_bytes("png", (256, 256))
     info, body = _child("vlm_image", data, **{**_VLM, "min_dimension": 64})
@@ -560,6 +573,11 @@ def test_animation_falls_back_to_first_frame() -> None:
         info, body = _child(task, data, **options)
         with Image.open(BytesIO(body)) as img:
             assert getattr(img, "n_frames", 1) == 1 and img.width == info["width"] == width, (name, info)
+    # 描述路径：动图编码超过软时限也退回首帧
+    with _patched("_CHILD_LIMITS", _SMALL_LIMITS):
+        info, body = _child("vlm_image", _tiny_frames_gif(80_000), **{**_VLM, "max_animation_frames": 0})
+    with Image.open(BytesIO(body)) as img:
+        assert getattr(img, "n_frames", 1) == 1 and img.size == (1, 1), img.size
     print("ok: animations that cannot be kept come back as their first frame")
 
 
@@ -1331,6 +1349,7 @@ def test_public_fetch_through_guard() -> None:
 
             image = await _fetch(_direct_plugin(), f"http://public.test:{port}/i.png")
             assert image["success"] and image["content_items"][0]["mime_type"] == "image/png"
+            assert b64decode(image["content_items"][0]["data"]) == png
 
             second = await _fetch(_direct_plugin(), f"http://two.test:{port}/page")
             assert second["success"], second["content"]
@@ -1443,19 +1462,19 @@ async def _drip(writer) -> None:
 
 
 def test_fallback_fetch_shares_the_deadline() -> None:
-    """jina 失败后的本地抓取与探测共用同一个总时限：探测用掉 0.4 s，只剩 0.6 s。"""
+    """jina 失败后的本地抓取（网页与 PDF）与探测共用同一个总时限：探测用掉 1 s，总共 4 s 只剩 3 s。"""
 
     async def run() -> None:
         seen: list[str] = []
 
         async def on_client(reader, writer):
             head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1")
-            seen.append(head.split(" ")[1])
-            if len(seen) == 1:  # 探测：慢慢给出类型，交给 jina
-                await asyncio.sleep(0.4)
-                writer.write(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 20\r\n\r\n" + b"y" * 20
-                )
+            path = head.split(" ")[1]
+            seen.append(path)
+            if seen.count(path) == 1:  # 探测：慢慢给出类型，交给 jina
+                await asyncio.sleep(1.0)
+                kind = b"application/pdf" if path == "/pdf" else b"text/html"
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: 20\r\n\r\n" % kind + b"y" * 20)
                 await writer.drain()
                 writer.close()
             else:
@@ -1464,24 +1483,32 @@ def test_fallback_fetch_shares_the_deadline() -> None:
         server = await asyncio.start_server(on_client, _PUBLIC, 0)
         port = server.sockets[0].getsockname()[1]
         jina, jina_port, _ = await _serve(_text("down", status=500))
-        instance = _direct_plugin()
-        instance._jina_enabled = True
-        instance._timeout = 0.5
         deadlines: list[float] = []
-        download = instance._download_body
 
-        async def recorded(client, url, *, deadline, **kwargs):
-            deadlines.append(deadline)
-            return await download(client, url, deadline=deadline, **kwargs)
+        def plugin():
+            instance = _direct_plugin()
+            instance._jina_enabled = True
+            instance._timeout = 2.0
+            download = instance._download_body
 
-        instance._download_body = recorded  # type: ignore[method-assign]
+            async def recorded(client, url, *, deadline, **kwargs):
+                deadlines.append(deadline)
+                return await download(client, url, deadline=deadline, **kwargs)
+
+            instance._download_body = recorded  # type: ignore[method-assign]
+            return instance
+
         with _patched("JINA_READER_BASE", f"http://jina.test:{jina_port}/"):
             async with _fake_net({"drip.test": [_PUBLIC], "jina.test": [_PUBLIC]}):
-                result = await asyncio.wait_for(_fetch(instance, f"http://drip.test:{port}/"), 6)
+                results = await asyncio.wait_for(
+                    _all(*(_fetch(plugin(), f"http://drip.test:{port}/{kind}") for kind in ("html", "pdf"))), 15
+                )
         server.close()
         jina.close()
-        assert len(seen) == 2 and not result["success"] and "超时" in result["content"], (seen, result["content"])
-        assert len(deadlines) == 1 and deadlines[0] <= 0.6, deadlines
+        assert sorted(seen) == ["/html", "/html", "/pdf", "/pdf"], seen
+        for result in results:
+            assert not result["success"] and "超时" in result["content"], result["content"]
+        assert len(deadlines) == 2 and max(deadlines) <= 3.0, deadlines
 
     asyncio.run(run())
     instance = _direct_plugin()
@@ -1529,7 +1556,9 @@ def test_page_images_go_through_guard_and_deadline(tmp_dir: Path) -> None:
         markdown = (
             f"![a](http://{_INTERNAL}:{port}/a.png) ![b](http://ß.evil.test:{port}/b.png) "
             f"![c](http://rebind.test:{port}/c.png) ![d](http://drip.test:{port}/d.png) "
-            f"![e](http://drip.test:{port}/e.png) ![f](http://drip.test:{port}/f.png)"
+            f"![e](http://drip.test:{port}/e.png) ![f](http://drip.test:{port}/f.png) "
+            # 比同时排序的张数多几轮：每个请求各算时限的话，一轮就是 1 s
+            + " ".join(f"![x](http://drip.test:{port}/{number}.png)" for number in range(40))
         )
         async with _fake_net(names):
             started = time.monotonic()
@@ -1562,29 +1591,30 @@ async def _watched(coro) -> SimpleNamespace:
     """运行 coro，同时另一个协程每 10 ms 打点。
 
     stall：两次打点之间本线程用掉的最多 CPU 秒数，也就是本进程自己把事件循环卡住的时间（机器忙不算）；
+    gap：两次打点之间最长隔了多少秒（不占 CPU 的阻塞等待 stall 看不见，打点照样停）；
     grown：本进程内存峰值比开始时多出的 MB。
     """
-    worst = [0.0]
+    worst, gap = [0.0], [0.0]
 
     async def beat() -> None:
-        last = time.thread_time()
+        last, tick = time.thread_time(), time.monotonic()
         while True:
             await asyncio.sleep(0.01)
-            now = time.thread_time()
-            worst[0] = max(worst[0], now - last)
-            last = now
+            now, at = time.thread_time(), time.monotonic()
+            worst[0], gap[0] = max(worst[0], now - last), max(gap[0], at - tick)
+            last, tick = now, at
 
     task = asyncio.create_task(beat())
     await asyncio.sleep(0.05)
     Path("/proc/self/clear_refs").write_text("5")  # 峰值从现在重新算
     before = _memory_mb("VmRSS")
-    started = time.monotonic()
+    started, gap[0] = time.monotonic(), 0.0
     result = await coro
     elapsed = time.monotonic() - started
     grown = _memory_mb("VmHWM") - before
-    await asyncio.sleep(0.05)
+    await asyncio.sleep(0.05)  # 让卡住之后的那一次打点记下来
     task.cancel()
-    return SimpleNamespace(result=result, stall=worst[0], elapsed=elapsed, grown=grown)
+    return SimpleNamespace(result=result, stall=worst[0], elapsed=elapsed, grown=grown, gap=gap[0])
 
 
 def _describing(instance, tmp_dir: Path, max_images: int) -> None:
@@ -2133,8 +2163,9 @@ def _tiny_frames_tiff(frames: int) -> bytes:
     return b"".join(out)
 
 
-# 测试用的小上限：软时限 1 s、内存 400 MB，每一种都在几秒内碰到
-_SMALL_LIMITS = {**fetch_plugin._CHILD_LIMITS, "soft_seconds": 1, "memory_bytes": 400 * 1024 * 1024}
+# 测试用的小上限：软时限 4 s、内存 400 MB，每一种都在几秒内碰到。软时限短到 1 s 时，机器忙起来连该转成的
+# 页面也会超时
+_SMALL_LIMITS = {**fetch_plugin._CHILD_LIMITS, "soft_seconds": 4, "memory_bytes": 400 * 1024 * 1024}
 _PLAIN = "以下是纯文本"
 _TOO_LONG = "只保留了开头部分"
 
@@ -2152,8 +2183,8 @@ def test_hostile_content_is_contained() -> None:
         "FA2 ol start of 4000 digits": (
             "text/html", b"<ol start=" + b"9" * 4000 + b"><li>" + b"line<br>" * 3000 + b"</li></ol>", _TOO_LONG, "line",
         ),
-        "FN2 json at depth 300": (
-            "application/json", b"[" * 300 + b"0," * 20_000 + b"0" + b"]" * 300, _TOO_LONG, "```json",
+        "FN2 json at depth 900": (
+            "application/json", b"[" * 900 + b"0," * 250_000 + b"0" + b"]" * 900, _TOO_LONG, "```json",
         ),
         "FN4 colspan of 5000 digits": (
             "text/html", b"<table><tr><td colspan=" + b"9" * 5000 + b">cell</td></tr></table>", _PLAIN, "cell",
@@ -2216,6 +2247,12 @@ def test_hostile_content_is_contained() -> None:
             assert result["success"], (name, result["content"][:300])
             info = result["content_items"][0]["metadata"]
             assert (info["width"], info["height"]) == size and not info["animation_preserved"], (name, info)
+            returned = b64decode(result["content_items"][0]["data"])
+            if info["converted"]:
+                with Image.open(BytesIO(returned)) as img:
+                    assert img.size == size and getattr(img, "n_frames", 1) == 1, (name, img.format, img.size)
+            else:
+                assert returned == markers, name
             assert ("动图只取了首帧" in result["content"]) == ("frames" in name), (name, result["content"][:300])
         assert watched.stall < 0.5, f"事件循环被卡住 {watched.stall:.2f}s"
         assert watched.grown < 100, f"插件进程多占 {watched.grown:.0f} MB"
@@ -2225,7 +2262,8 @@ def test_hostile_content_is_contained() -> None:
             f"longest stall {watched.stall:.2f}s, +{watched.grown:.0f} MB)"
         )
 
-    with _patched("_CHILD_LIMITS", _SMALL_LIMITS):
+    # 二十来个转换排两个位置，忙的机器上靠后的要排一分钟：这里不测排队时限
+    with _patched("_CHILD_LIMITS", _SMALL_LIMITS), _patched("_CHILD_WALL_SECONDS", 150.0):
         asyncio.run(run())
 
 
@@ -2264,6 +2302,15 @@ def test_killed_child_is_an_error_and_not_cached() -> None:
             task = asyncio.create_task(_fetch(_direct_plugin(), f"http://evil.test:{port}/slow"))
             while not children():
                 await asyncio.sleep(0.01)
+            # 内存不够时内核先杀它；不写核心转储（里面有页面内容）。上限在子进程就绪前设好
+            child = Path("/proc") / children().split()[0]
+            deadline = time.monotonic() + 10
+            while (child / "oom_score_adj").read_text().strip() != "1000" and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+            limits = [line.split() for line in (child / "limits").read_text().splitlines()]
+            assert (child / "oom_score_adj").read_text().strip() == "1000"
+            assert ["Max", "core", "file", "size", "0", "0", "bytes"] in limits, limits
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
@@ -2314,6 +2361,9 @@ def test_child_that_cannot_start_or_talks_too_much(tmp_dir: Path) -> None:
             "import json, os, sys\nprint('ready', flush=True)\nsys.stdin.buffer.read()\nprint(json.dumps(dict(os.environ)))"
         )
         assert "FETCH_TEST_SECRET" not in convert()[0], "子进程不该拿到父进程的环境变量"
+        child.write_text("import sys, time\nprint('ready', flush=True)\nsys.stdin.buffer.read()\ntime.sleep(2)\nprint('{}')")
+        waiting = asyncio.run(_watched(instance._run_child("page", b"x")))
+        assert waiting.gap < 1.0, f"等子进程的 2 s 里事件循环应照常转，停了 {waiting.gap:.2f}s"
     finally:
         del os.environ["FETCH_TEST_SECRET"]
     print("ok: a child that cannot start says why, one that floods the pipe is stopped")
@@ -2388,7 +2438,13 @@ def test_compressed_answers_are_bounded() -> None:
         server.close()
         assert all("accept-encoding: gzip, deflate\r\n" in head for head in seen), seen[0]
 
-    asyncio.run(run())
+    # 装了 brotli / zstandard 时 httpx 默认还会要 br、zstd：这里当作装了
+    default = httpx._client.ACCEPT_ENCODING
+    httpx._client.ACCEPT_ENCODING = "gzip, deflate, br, zstd"
+    try:
+        asyncio.run(run())
+    finally:
+        httpx._client.ACCEPT_ENCODING = default
     print("ok: stacked encodings refused, one gzip among other names read, redirect bodies dropped, gzip bounded")
 
 
@@ -2503,6 +2559,7 @@ def test_long_text_is_cut_with_a_note() -> None:
             lambda path, headers: (200, {"Content-Type": "application/pdf" if path == "/pdf" else "text/html"}, page.encode())
         )
         jina, jina_port, _ = await _serve(_text("# jina 标题\n\n" + "j" * 50000))
+        broken, broken_port, _ = await _serve(_text("down", status=500))
         names = {"big.test": [_PUBLIC], "jina.test": [_PUBLIC]}
         with (
             _patched("_MAX_TEXT_DOWNLOAD_SIZE", 2000),
@@ -2518,6 +2575,10 @@ def test_long_text_is_cut_with_a_note() -> None:
                 out = await _fetch(instance, f"http://big.test:{port}/")
                 assert out["provider"] == "jina" and out["metadata"]["title"] == "jina 标题", out["metadata"]
                 assert "正文超过 2000 字节" in out["metadata"]["note"] and out["total_chars"] < 2000
+                with _patched("JINA_READER_BASE", f"http://jina.test:{broken_port}/"):
+                    out = await _fetch(instance, f"http://big.test:{port}/")
+                assert out["provider"] == "markdownify" and out["total_chars"] < 2000, out["content"][:300]
+                assert "正文超过 2000 字节" in out["metadata"]["note"], out["metadata"]
 
                 # PDF 不受文本上限约束，用 fetch.max_download_size；缺了后半截就没有用，所以超过是错误
                 out = await _fetch(_direct_plugin(), f"http://big.test:{port}/pdf")
@@ -2528,6 +2589,7 @@ def test_long_text_is_cut_with_a_note() -> None:
                 assert "PDF超过下载大小上限" in out["content"], out["content"][:300]
         server.close()
         jina.close()
+        broken.close()
 
     asyncio.run(run())
     print("ok: text over the limit is cut with a note")
