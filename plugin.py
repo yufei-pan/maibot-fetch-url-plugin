@@ -164,11 +164,12 @@ class FetchUrlError(Exception):
 
 
 def _render(template: str, **values: Any) -> str:
-    """使用 ``str.replace`` 渲染模板，避免正文中的花括号导致 format 异常。"""
-    rendered = template
-    for key, value in values.items():
-        rendered = rendered.replace("{" + key + "}", str(value))
-    return rendered
+    """一遍替换模板里的占位符，不认识的花括号原样保留。
+
+    只扫模板一遍：填进去的网址、正文里若也有 ``{content}``，不再展开（逐个替换时，一个带几十个 ``{content}``
+    的网址能把总结提示词撑到上千万字符）。
+    """
+    return re.sub(r"\{(\w+)\}", lambda match: str(values.get(match[1], match[0])), template)
 
 
 def resolve_llm_route(

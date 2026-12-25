@@ -1654,6 +1654,44 @@ def test_one_bad_picture_link_does_not_fail_the_page(tmp_dir: Path) -> None:
     print("ok: a bad picture link leaves the rest of the page and its pictures alone")
 
 
+def test_summary_prompt_fills_each_placeholder_once() -> None:
+    """RO-2：跳转到带几十个 ``{content}`` 的地址，总结提示词里仍只有一份正文。"""
+    page = "正文" * 25_000
+    address = "/big?" + "{content}" * 50
+
+    def respond(path, headers):
+        if path == "/go":
+            return 302, {"Location": address}, b""
+        return 200, {"Content-Type": "text/plain; charset=utf-8"}, page.encode()
+
+    async def run() -> None:
+        server, port, _ = await _serve(respond)
+        instance = _direct_plugin()
+        prompts: list[str] = []
+
+        async def setting(key: str, default: str = "") -> str:
+            return "{content}" if key == "personality.personality" else default  # 自己的配置里写了也一样
+
+        async def generate(prompt, configured, **extra):
+            prompts.append(prompt)
+            return {"success": True, "response": "摘要"}
+
+        instance.ctx.config = SimpleNamespace(get=setting)
+        instance._llm_generate = generate  # type: ignore[method-assign]
+        async with _fake_net({"braces.test": [_PUBLIC]}):
+            out = await instance._invoke_fetch_url(
+                url=f"http://braces.test:{port}/go", start_char=0, end_char=-1,
+                on_exceed="summarize", summary_focus="", return_image=True,
+            )
+        server.close()
+        assert out["success"] and out["processed"] == "summarized", out["content"][:300]
+        (prompt,) = prompts
+        assert address in prompt and prompt.count(page) == 1 and len(prompt) < len(page) + 3000, len(prompt)
+
+    asyncio.run(run())
+    print("ok: an address holding {content} is not expanded in the summary prompt")
+
+
 def test_hostile_markdown_line_is_not_quadratic() -> None:
     async def run() -> None:
         instance = _direct_plugin()
