@@ -31,7 +31,7 @@ import tomllib
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN_DIR))
 
-from PIL import Image
+from PIL import Image, features
 
 import plugin as fetch_plugin
 
@@ -481,6 +481,32 @@ def test_inbound_format_conversion() -> None:
         with Image.open(BytesIO(body)) as img:
             assert img.format == target.upper()
     print("ok: unsupported format converted to every target format")
+
+
+def test_only_ordinary_picture_formats_are_opened() -> None:
+    """R1-M1：EPS（也可以藏在 IPTC 里）会让 Pillow 调用 Ghostscript 执行发来的脚本；子进程只认常见的图片格式。"""
+
+    def field(record: int, dataset: int, body: bytes) -> bytes:
+        return bytes([0x1C, record, dataset]) + struct.pack(">H", len(body)) + body
+
+    eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 20 20\n0 0 20 20 rectfill\nshowpage\n%%EOF\n"
+    iptc = (
+        field(3, 60, b"\x01\x00") + field(3, 20, struct.pack(">H", 20)) + field(3, 30, struct.pack(">H", 20))
+        + field(3, 120, b"\x05") + field(8, 10, eps)
+    )
+    for data in (eps, iptc, _make_image_bytes("ppm", (20, 20))):
+        for task, options in (("image_info", {}), ("inbound_image", _INBOUND), ("vlm_image", _VLM)):
+            try:
+                answer = _child(task, data, **options)[0]
+            except fetch_plugin.FetchUrlError as exc:
+                assert "图片解析失败" in str(exc) and "UnidentifiedImageError" in str(exc), (task, data[:4], exc)
+            else:
+                raise AssertionError((task, data[:4], answer))
+    for fmt in ("jpeg", "png", "gif", "webp", "bmp", "tiff", "avif", "ico"):
+        if fmt != "avif" or features.check("avif"):
+            info = _child("image_info", _make_image_bytes(fmt, (32, 32)))[0]
+            assert info == {"width": 32, "height": 32, "format": fmt}, info
+    print("ok: only ordinary picture formats are opened, never EPS")
 
 
 def test_vlm_prepare_always_compresses() -> None:

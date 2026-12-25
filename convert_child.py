@@ -13,6 +13,7 @@ import _thread
 import codecs
 import contextlib
 import gc
+import importlib
 import json
 import math
 import signal
@@ -31,6 +32,10 @@ _STARTED = time.monotonic()
 _limits: dict[str, int] = {}
 
 _IMAGE_TASKS = ("inbound_image", "vlm_image", "image_info")
+
+# 抓来的图片只按这些格式打开，别的和“不是图片”一样报错。Pillow 解码 EPS（也可以藏在 IPTC 文件里）是调用外部的
+# Ghostscript 执行里面的 PostScript。MPO（带第二张图的 JPEG）经 JPEG 认出来。由 load_libraries 填写
+_IMAGE_FORMATS: list[str] = []
 
 # 直接抓取图片（入站 content_items）的质量搜索 / 尺寸缩放迭代上限
 _MAX_INBOUND_QUALITY_ITERATIONS = 6
@@ -302,16 +307,16 @@ def pdf(data: bytes) -> tuple[dict[str, Any], str]:
 
 def _open_image(data: bytes) -> Image.Image:
     """校验图片并解码首帧。"""
-    with Image.open(BytesIO(data)) as probe:
+    with Image.open(BytesIO(data), formats=_IMAGE_FORMATS) as probe:
         probe.verify()
-    image = Image.open(BytesIO(data))
+    image = Image.open(BytesIO(data), formats=_IMAGE_FORMATS)
     image.load()
     return image
 
 
 def _has_second_frame(data: bytes) -> bool:
     """是不是动图 / 多页图。不问总帧数：TIFF 要逐帧走完才知道，几十万帧要走很久。"""
-    with Image.open(BytesIO(data)) as image:
+    with Image.open(BytesIO(data), formats=_IMAGE_FORMATS) as image:
         try:
             image.seek(1)
         except EOFError:
@@ -614,7 +619,7 @@ def vlm_image(
 
 def image_info(data: bytes) -> tuple[dict[str, Any], bytes]:
     """图片的尺寸与格式（来自文件头）。"""
-    with Image.open(BytesIO(data)) as image:
+    with Image.open(BytesIO(data), formats=_IMAGE_FORMATS) as image:
         return {
             "width": image.width, "height": image.height, "format": _normalize_image_format(image.format),
         }, b""
@@ -630,6 +635,11 @@ def load_libraries(task: str) -> None:
     global BeautifulSoup, EncodingDetector, MarkdownConverter, PdfReader, Image, ImageOps, ImageSequence
     if task in _IMAGE_TASKS:
         from PIL import Image, ImageOps, ImageSequence
+
+        for name in ("Jpeg", "Png", "Gif", "WebP", "Bmp", "Tiff", "Avif", "Ico"):
+            with contextlib.suppress(ImportError):  # AVIF 从 Pillow 11.3 起才有
+                importlib.import_module(f"PIL.{name}ImagePlugin")
+                _IMAGE_FORMATS.append(name.upper())
     elif task == "pdf":
         from pypdf import PdfReader
     else:
