@@ -19,6 +19,7 @@ import math
 import re
 import shutil
 import socket
+import sys
 import time
 from base64 import b64encode
 from collections import OrderedDict
@@ -114,6 +115,13 @@ _CACHE_FLUSH_DELAY_SECONDS = 5.0
 # 网页 / 文本 / jina 正文的下载上限（图片与 PDF 仍用 fetch.max_download_size）。解析 HTML 的耗时与内存
 # 随体积增长，实测 4 MB：文章类页面约 10 s、多占 0.2 GB；刻意构造的页面最长约 45 s、1.1 GB
 _MAX_TEXT_DOWNLOAD_SIZE = 4 * 1024 * 1024
+
+# 抓取缓存的总字节上限：默认单次下载上限 64 MB，装得下两个这样的最大条目
+_FETCH_CACHE_MAX_BYTES = 128 * 1024 * 1024
+
+# 解码像素预算（宽 × 高 × 帧数）：Pillow 默认的 MAX_IMAGE_PIXELS（超过即告警疑似解压炸弹）。
+# 实测单张这么大的图缩放转码，峰值多占 0.55–0.9 GB
+_MAX_DECODE_PIXELS = 89_478_485
 
 # markdownify 有几处平方级代码（<ol> 编号、<thead> / <tbody> 里的行）和随嵌套层数放大的缩进，
 # 几百 KB 的页面就能转几分钟；超过时限（秒）改为纯文本。15 s 是默认工具超时 195 s 减去 jina 30 s、
@@ -612,6 +620,31 @@ def _adaptive_quality_search_inbound(
     return encoded, quality, False
 
 
+def _check_pixels(image: Image.Image) -> None:
+    """解码前按文件头声明的尺寸把关（见 _MAX_DECODE_PIXELS）。"""
+    if image.width * image.height > _MAX_DECODE_PIXELS:
+        raise FetchUrlError(f"图片像素过多（{image.width}x{image.height}），超过解码上限")
+
+
+def _all_frames_fit(data: bytes) -> bool:
+    """整段动画解码出来是否仍在像素预算内。
+
+    逐帧累加实际尺寸：GIF 的后续帧可能撑大画布（``n_frames`` 看不出来），TIFF / MPO 各页尺寸可以
+    不同。另开一个对象走帧（走过的帧会被解码），超出预算的那一帧不会被解码。
+    """
+    total = 0
+    try:
+        with Image.open(BytesIO(data)) as image:
+            for index in range(getattr(image, "n_frames", 1)):
+                image.seek(index)
+                total += image.width * image.height
+                if total > _MAX_DECODE_PIXELS:
+                    return False
+    except Image.DecompressionBombError:  # 某一帧超过了 Pillow 的硬上限
+        return False
+    return True
+
+
 def _normalize_inbound_image_blocking(
     data: bytes,
     *,
@@ -633,6 +666,7 @@ def _normalize_inbound_image_blocking(
         probe.verify()
 
     image = Image.open(BytesIO(data))
+    _check_pixels(image)
     image.load()
     src_format = _normalize_image_format(image.format or "")
     animated = getattr(image, "n_frames", 1) > 1
@@ -653,7 +687,7 @@ def _normalize_inbound_image_blocking(
         }
 
     target_fmt = convert_format
-    keep_animation = animated and target_fmt in {"webp", "gif"}
+    keep_animation = animated and target_fmt in {"webp", "gif"} and _all_frames_fit(data)
     work = image
     if animated:
         image.seek(0)
@@ -909,6 +943,7 @@ def _normalize_vlm_image_blocking(
         probe.verify()
 
     image = Image.open(BytesIO(data))
+    _check_pixels(image)
     image.load()
     src_format = _normalize_image_format(image.format or "")
     is_animated = bool(getattr(image, "is_animated", False)) and getattr(image, "n_frames", 1) > 1
@@ -919,6 +954,8 @@ def _normalize_vlm_image_blocking(
         frame_count = getattr(image, "n_frames", 1)
         if frame_count > max_animation_frames:
             keep_animation = False
+    if keep_animation and not _all_frames_fit(data):
+        keep_animation = False  # 超过像素预算：只取首帧
 
     if keep_animation:
         encoded = _encode_animated(image, target_fmt, max_quality)
@@ -986,6 +1023,7 @@ def _prepare_vlm_image_blocking(
         with Image.open(BytesIO(data)) as probe:
             probe.verify()
         with Image.open(BytesIO(data)) as image:
+            _check_pixels(image)
             image.load()
             width, height = image.size
     except Exception:
@@ -1109,6 +1147,13 @@ class AltTextCache:
             pass
 
 
+def _payload_size(value: Any) -> int:
+    """缓存条目大致占用的内存字节数。"""
+    if isinstance(value, dict):
+        return sum(_payload_size(item) for item in value.values())
+    return sys.getsizeof(value)
+
+
 class FetchResultCache:
     """抓取原始结果的内存 LRU 缓存（带 TTL）。
 
@@ -1136,18 +1181,26 @@ class FetchResultCache:
         return payload
 
     def put(self, key: str, payload: dict[str, Any]) -> None:
-        """写入缓存并淘汰最旧条目。"""
-        if self._max_entries <= 0 or self._ttl_seconds <= 0:
+        """写入缓存，丢弃过期条目，并按条数与总字节数淘汰最旧条目。"""
+        if self._max_entries <= 0 or self._ttl_seconds <= 0 or _payload_size(payload) > _FETCH_CACHE_MAX_BYTES:
             return
+        self._drop_expired()
         self._entries[key] = (time.monotonic(), payload)
         self._entries.move_to_end(key)
-        while len(self._entries) > self._max_entries:
-            self._entries.popitem(last=False)
+        total = sum(_payload_size(entry) for _, entry in self._entries.values())
+        while len(self._entries) > self._max_entries or total > _FETCH_CACHE_MAX_BYTES:
+            _, (_, dropped) = self._entries.popitem(last=False)
+            total -= _payload_size(dropped)
 
     def set_limits(self, max_entries: int, ttl_seconds: float) -> None:
         """热更新容量与 TTL。"""
         self._max_entries = max(0, max_entries)
         self._ttl_seconds = max(0.0, float(ttl_seconds))
+        self._drop_expired()
+        while len(self._entries) > self._max_entries:
+            self._entries.popitem(last=False)
+
+    def _drop_expired(self) -> None:
         now = time.monotonic()
         expired = [
             key
@@ -1156,8 +1209,6 @@ class FetchResultCache:
         ]
         for key in expired:
             self._entries.pop(key, None)
-        while len(self._entries) > self._max_entries:
-            self._entries.popitem(last=False)
 
 
 # --------------------------------------------------------------------------- #

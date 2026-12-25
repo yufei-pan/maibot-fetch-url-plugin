@@ -1441,6 +1441,93 @@ def test_pathological_html_converts_in_bounded_time() -> None:
     print("ok: pathological HTML converts in bounded time and keeps its text")
 
 
+def test_fetch_cache_byte_limit() -> None:
+    with _patched("_FETCH_CACHE_MAX_BYTES", 1_000_000):
+        cache = fetch_plugin.FetchResultCache(max_entries=128, ttl_seconds=600)
+        for name in ("a", "b", "c"):
+            cache.put(name, {"kind": "image", "probe": {"data": name.encode() * 400_000}, "metadata": {}})
+        assert cache.get("a") is None and cache.get("b") is not None and cache.get("c") is not None
+        cache.put("huge", {"kind": "text", "markdown": "x" * 2_000_000})
+        assert cache.get("huge") is None and cache.get("c") is not None, "超大条目不应挤掉其它条目"
+
+    cache = fetch_plugin.FetchResultCache(max_entries=128, ttl_seconds=600)
+    cache.put("old", {"kind": "text", "markdown": "o"})
+    cache._entries["old"] = (cache._entries["old"][0] - 601, cache._entries["old"][1])
+    cache.put("new", {"kind": "text", "markdown": "n"})
+    assert list(cache._entries) == ["new"], "过期条目应在写入时丢弃"
+    print("ok: fetch cache is bounded by bytes and drops expired entries")
+
+
+def _gif_with_growing_canvas(first: tuple[int, int], later: tuple[int, int], count: int) -> bytes:
+    """首帧很小、后续帧撑大画布的 GIF（拼接两张单帧 GIF 的帧数据）。"""
+
+    def split(size: tuple[int, int]) -> tuple[bytes, bytes]:
+        buffer = BytesIO()
+        Image.new("P", size).save(buffer, format="GIF")
+        data = buffer.getvalue()
+        flags = data[10]
+        offset = 13 + (3 * 2 ** ((flags & 7) + 1) if flags & 0x80 else 0)
+        while data[offset] == 0x21:  # 扩展块
+            offset += 2
+            while data[offset]:
+                offset += data[offset] + 1
+            offset += 1
+        return data[:offset], data[offset:-1]
+
+    head, frame = split(first)
+    return head + frame + split(later)[1] * count + b";"
+
+
+def test_growing_gif_canvas_is_counted() -> None:
+    gif = _gif_with_growing_canvas((16, 16), (200, 200), 3)
+    with Image.open(BytesIO(gif)) as image:
+        assert image.size == (16, 16) and image.n_frames == 4 and image.size == (16, 16)
+        image.seek(1)
+        assert image.size == (200, 200)
+    with _patched("_MAX_DECODE_PIXELS", 64 * 64 * 3):  # 按首帧算 4 帧只有 1024 像素
+        out = fetch_plugin._normalize_vlm_image_blocking(gif, **_VLM)
+        assert out["animation_preserved"] is False and out["width"] == 16, (out["animation_preserved"], out["width"])
+        out = fetch_plugin._normalize_inbound_image_blocking(gif, **{**_INBOUND, "acceptable_formats": {"png"}})
+        assert out["animation_preserved"] is False and out["width"] == 16, (out["animation_preserved"], out["width"])
+    print("ok: frames that enlarge the GIF canvas count against the pixel budget")
+
+
+def test_image_pixel_budget() -> None:
+    gif = _make_animated_gif_bytes((64, 64), frames=4)
+    to_webp = {**_INBOUND, "acceptable_formats": {"png"}}
+    with _patched("_MAX_DECODE_PIXELS", 64 * 64 * 3):
+        out = fetch_plugin._normalize_inbound_image_blocking(gif, **to_webp)
+        assert out["animation_preserved"] is False and out["width"] == 64, out["animation_preserved"]
+        with Image.open(BytesIO(out["data"])) as image:
+            assert getattr(image, "n_frames", 1) == 1
+        out = fetch_plugin._normalize_vlm_image_blocking(gif, **_VLM)
+        assert out["animation_preserved"] is False
+        # 原样回传不解码其余帧，动图保持原样
+        out = fetch_plugin._normalize_inbound_image_blocking(gif, **_INBOUND)
+        assert out["data"] == gif and out["animation_preserved"] is True
+
+        big = _make_image_bytes("png", (200, 200))
+        try:
+            fetch_plugin._normalize_inbound_image_blocking(big, **_INBOUND)
+        except fetch_plugin.FetchUrlError as exc:
+            assert "像素" in str(exc)
+        else:
+            raise AssertionError("超过像素预算的单帧图应被拒绝")
+        assert fetch_plugin._prepare_vlm_image_blocking(big, min_dimension=1, **_VLM) is None
+
+        # 多页 TIFF 各页尺寸不同：按逐页总和计算
+        pages = [Image.new("RGB", (8, 8)), Image.new("RGB", (64, 64)), Image.new("RGB", (64, 64)),
+                 Image.new("RGB", (64, 64))]
+        buffer = BytesIO()
+        pages[0].save(buffer, format="TIFF", save_all=True, append_images=pages[1:])
+        out = fetch_plugin._normalize_inbound_image_blocking(buffer.getvalue(), **_INBOUND)
+        assert out["animation_preserved"] is False and out["width"] == 8
+
+    out = fetch_plugin._normalize_inbound_image_blocking(gif, **to_webp)
+    assert out["animation_preserved"] is True
+    print("ok: images are judged by width x height x frames before decoding")
+
+
 def main() -> None:
     import tempfile
 
@@ -1500,6 +1587,9 @@ def main() -> None:
     test_big_html_page_does_not_block_loop()
     test_text_download_has_its_own_limit()
     test_pathological_html_converts_in_bounded_time()
+    test_fetch_cache_byte_limit()
+    test_growing_gif_canvas_is_counted()
+    test_image_pixel_budget()
     print("\n全部冒烟测试通过")
 
 
